@@ -6,19 +6,27 @@
 """Configuration for a simple Bd robot."""
 
 
+from isaaclab.sensors.imu.imu_cfg import ImuCfg
 import isaaclab.sim as sim_utils
-from isaaclab.actuators import ImplicitActuatorCfg
 from isaaclab.assets import ArticulationCfg
-from isaaclab.utils.assets import ISAACLAB_NUCLEUS_DIR
 from isaaclab.actuators import DelayedPDActuatorCfg
+from isaaclab.utils.configclass import configclass
 
 ##
 # Configuration
 ##
 
+
+
+BD_IMU_CFG = ImuCfg(
+    prim_path="{ENV_REGEX_NS}/Robot/base_link",
+    update_period=0.01,
+    debug_vis=False
+)
+
 BD_CFG = ArticulationCfg(
     spawn=sim_utils.UsdFileCfg(
-        usd_path=f"C:/IsaacLab/BD_Files/robot/robot.usd",
+        usd_path=f"C:/IsaacLab/BD_SimData/robot/robot.usd",
         activate_contact_sensors=True,
         rigid_props=sim_utils.RigidBodyPropertiesCfg(
             disable_gravity=False,
@@ -30,89 +38,101 @@ BD_CFG = ArticulationCfg(
             max_depenetration_velocity=1.0,
         ),
         articulation_props=sim_utils.ArticulationRootPropertiesCfg(
-            enabled_self_collisions=True, solver_position_iteration_count=4, solver_velocity_iteration_count=0
+            enabled_self_collisions=False, solver_position_iteration_count=4, solver_velocity_iteration_count=0
         ),
     ),
+
     init_state=ArticulationCfg.InitialStateCfg(
-        pos=(0.0, 0.0, 2.0), joint_pos={
-            "LH_Z_HR": 0.0,
-            "RH_Z_HR": 0.0,
-            "N_X_NE": 0.0,
-            "H_X_NE": 0.0,
-            "LH_X_HFE": 0.0,
-            "RH_X_HFE": 0.0,
-            "LUL_Y_HAA": 0.0,
-            "RUL_Y_HAA": 0.0,
-            "H_Z_NE": 0.0,
-            "LLL_X_KFE": 0.0,
-            "RLL_X_KFE": 0.0,
-            "LF_X_FFE": 0.0,
-            "RF_X_FFE": 0.0
-            }
+        pos=(0.0, 0.0, 0.28), joint_pos={
+            "Left_Hip_Yaw_joint": 0.0,
+            "Right_Hip_Yaw_joint": 0.0,
+            "Left_Hip_Pitch_joint": 0.6109,        # 35°
+            "Right_Hip_Pitch_joint": 0.6109,       # 35°
+            "Left_Hip_Roll_joint": 0.0,
+            "Right_Hip_Roll_joint": 0.0,
+            "Left_Knee_Pitch_joint": -1.0472,      # -60°
+            "Right_Knee_Pitch_joint": -1.0472,     # -60°
+            "Left_Foot_Pitch_joint": 0.4363,       # 25°
+            "Right_Foot_Pitch_joint": 0.4363,      # 25°
+            "Lower_Neck_Pitch_joint": 0.6109,      # 35°
+            "Upper_Neck_Pitch_joint": 0.6109,      # 35°
+            "Head_Yaw_joint": 0.0,
+        }
     ),
     actuators={
-        "hr": DelayedPDActuatorCfg(
-            joint_names_expr=[".*HR"],
-            effort_limit=4.0,
+        "Hip_Yaw_joint": DelayedPDActuatorCfg(
+            joint_names_expr=[".*Hip_Yaw_joint"],
+            effort_limit=3.9227,
             velocity_limit=5.817,
             stiffness=10.0,
             damping=1.5,
-            armature=6.9e-5 * 81,
+            armature=6e-5,
             friction=0.02,
             min_delay=0,
             max_delay=4,
         ),
-        "ne": DelayedPDActuatorCfg(
-            joint_names_expr=[".*NE"],
-            effort_limit=1.0,
-            velocity_limit=5.2360,
-            stiffness=10.0,
-            damping=1.5,
-            armature=6.9e-5 * 81,
-            friction=0.02,
-            min_delay=0,
-            max_delay=4,
-        ),
-        "hfe": DelayedPDActuatorCfg(
-            joint_names_expr=[".*HFE"],
-            effort_limit=4.0,
+        "Hip_Pitch_joint": DelayedPDActuatorCfg(
+            joint_names_expr=[".*Hip_Pitch_joint"],
+            effort_limit=3.9227,
             velocity_limit=5.817,
             stiffness=10.0,
             damping=1.5,
-            armature=6.9e-5 * 81,
+            armature=6e-5,
             friction=0.02,
             min_delay=0,
             max_delay=4,
         ),
-        "haa": DelayedPDActuatorCfg(
-            joint_names_expr=[".*HAA"],
-            effort_limit=1.9,
-            velocity_limit=5.7080,
+        "Hip_Roll_joint": DelayedPDActuatorCfg(
+            joint_names_expr=[".*Hip_Roll_joint"],
+            effort_limit=1.911,
+            velocity_limit=5.0,
             stiffness=10.0,
-            damping=1.5,
-            armature=6.9e-5 * 81,
+            damping=1.0,
+            armature=2.2e-5,
             friction=0.02,
             min_delay=0,
             max_delay=4,
         ),
-        "kfe": DelayedPDActuatorCfg(
-            joint_names_expr=[".*KFE"],
-            effort_limit=8.0,
-            velocity_limit=2.9115,
-            stiffness=10.0,
-            damping=1.5,
-            armature=6.9e-5 * 81,
+        "Knee_Pitch_joint": DelayedPDActuatorCfg(
+            joint_names_expr=[".*Knee_Pitch_joint"],
+            effort_limit=1.96135,
+            velocity_limit=2.908,
+            stiffness=20.0,
+            damping=2.0,
+            armature=6e-5,
             friction=0.05,
             min_delay=0,
+            max_delay=8,
+        ),
+        "Foot_Pitch_joint": DelayedPDActuatorCfg(
+            joint_names_expr=[".*Foot_Pitch_joint"],
+            effort_limit=0.1765,
+            velocity_limit=10.472,
+            stiffness=6.0,
+            damping=1.0,
+            armature=4e-4,
+            friction=0.02,
+            min_delay=0,
             max_delay=4,
         ),
-        "ffe": DelayedPDActuatorCfg(
-            joint_names_expr=[".*FFE"],
-            effort_limit=1.9,
-            velocity_limit=5.7080,
-            stiffness=10.0,
-            damping=1.5,
-            armature=6.9e-5 * 81,
+        "Neck_Pitch_joint": DelayedPDActuatorCfg(
+            joint_names_expr=[".*Neck_Pitch_joint"],
+            effort_limit=0.1765,
+            velocity_limit=10.472,
+            stiffness=6.0,
+            damping=1.0,
+            armature=4e-4,
+            friction=0.02,
+            min_delay=0,
+            max_delay=4,
+        ),
+        "Head_Yaw_joint": DelayedPDActuatorCfg(
+            joint_names_expr=[".*Head_Yaw_joint"],
+            effort_limit=0.1765,
+            velocity_limit=10.472,
+            stiffness=6.0,
+            damping=1.0,
+            armature=4e-4,
             friction=0.02,
             min_delay=0,
             max_delay=4,

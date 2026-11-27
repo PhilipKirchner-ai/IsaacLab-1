@@ -61,7 +61,7 @@ class BdSceneCfg(InteractiveSceneCfg):
 class ActionsCfg:
     """Action specifications for the MDP."""
 
-    joint_effort = mdp.JointEffortActionCfg(asset_name="robot", joint_names=["LH_Z_HR", "RH_Z_HR", "N_X_NE", "LH_X_HFE", "RH_X_HFE", "LUL_Y_HAA", "RUL_Y_HAA", "H_Z_NE", "LLL_X_KFE", "RLL_X_KFE", "LF_X_FFE", "RF_X_FFE"], scale=1.0)
+    joint_effort = mdp.JointEffortActionCfg(asset_name="robot", joint_names=["Left_Hip_Yaw_joint", "Right_Hip_Yaw_joint", "Left_Hip_Pitch_joint", "Right_Hip_Pitch_joint", "Left_Hip_Roll_joint", "Right_Hip_Roll_joint", "Left_Knee_Pitch_joint", "Right_Knee_Pitch_joint", "Left_Foot_Pitch_joint", "Right_Foot_Pitch_joint", "Lower_Neck_Pitch_joint", "Upper_Neck_Pitch_joint", "Head_Yaw_joint"], scale=1.0)
 
 
 @configclass
@@ -93,7 +93,7 @@ class EventCfg:
         func=mdp.reset_joints_by_offset,
         mode="reset",
         params={
-            "asset_cfg": SceneEntityCfg("robot", joint_names=["LH_Z_HR", "RH_Z_HR"]),
+            "asset_cfg": SceneEntityCfg("robot", joint_names=["Left_Hip_Yaw_joint", "Right_Hip_Yaw_joint"]),
             "position_range": (-0.1, 0.1),
             "velocity_range": (-0.5, 0.5),
         },
@@ -103,7 +103,7 @@ class EventCfg:
         func=mdp.reset_joints_by_offset,
         mode="reset",
         params={
-            "asset_cfg": SceneEntityCfg("robot", joint_names=["N_X_NE"]),
+            "asset_cfg": SceneEntityCfg("robot", joint_names=["Lower_Neck_Pitch_joint"]),
             "position_range": (-0.1, 0.1),
             "velocity_range": (-0.5, 0.5),
         },
@@ -113,7 +113,7 @@ class EventCfg:
         func=mdp.reset_joints_by_offset,
         mode="reset",
         params={
-            "asset_cfg": SceneEntityCfg("robot", joint_names=["H_X_NE"]),
+            "asset_cfg": SceneEntityCfg("robot", joint_names=["Upper_Neck_Pitch_joint"]),
             "position_range": (-0.1, 0.1),
             "velocity_range": (-0.5, 0.5),
         },
@@ -123,7 +123,7 @@ class EventCfg:
         func=mdp.reset_joints_by_offset,
         mode="reset",
         params={
-            "asset_cfg": SceneEntityCfg("robot", joint_names=["RH_X_HFE", "LH_X_HFE"]),
+            "asset_cfg": SceneEntityCfg("robot", joint_names=["Right_Hip_Pitch_joint", "Left_Hip_Pitch_joint"]),
             "position_range": (-0.2, 0.2),
             "velocity_range": (-0.5, 0.5),
         },
@@ -133,7 +133,7 @@ class EventCfg:
         func=mdp.reset_joints_by_offset,
         mode="reset",
         params={
-            "asset_cfg": SceneEntityCfg("robot", joint_names=["H_Z_NE"]),
+            "asset_cfg": SceneEntityCfg("robot", joint_names=["Head_Yaw_joint"]),
             "position_range": (-1.0, 1.0),
             "velocity_range": (-0.3, 0.3),
         },
@@ -143,7 +143,7 @@ class EventCfg:
         func=mdp.reset_joints_by_offset,
         mode="reset",
         params={
-            "asset_cfg": SceneEntityCfg("robot", joint_names=["RUL_Y_HAA", "LUL_Y_HAA"]),
+            "asset_cfg": SceneEntityCfg("robot", joint_names=["Right_Upper_Leg_Roll_joint", "Left_Upper_Leg_Roll_joint"]),
             "position_range": (-0.1, 0.1),
             "velocity_range": (-0.5, 0.5),
         },
@@ -153,7 +153,7 @@ class EventCfg:
         func=mdp.reset_joints_by_offset,
         mode="reset",
         params={
-            "asset_cfg": SceneEntityCfg("robot", joint_names=["LLL_X_KFE", "RLL_X_KFE"]),
+            "asset_cfg": SceneEntityCfg("robot", joint_names=["Left_Knee_Pitch_joint", "Right_Knee_Pitch_joint"]),
             "position_range": (-0.2, 0.2),
             "velocity_range": (-0.5, 0.5),
         },
@@ -163,7 +163,7 @@ class EventCfg:
         func=mdp.reset_joints_by_offset,
         mode="reset",
         params={
-            "asset_cfg": SceneEntityCfg("robot", joint_names=["LF_X_FFE", "RF_X_FFE"]),
+            "asset_cfg": SceneEntityCfg("robot", joint_names=["Left_Foot_Pitch_joint", "Right_Foot_Pitch_joint"]),
             "position_range": (-0.3, 0.0),
             "velocity_range": (-0.5, 0.5),
         },
@@ -190,7 +190,7 @@ class RewardsCfg:
         func=mdp.feet_air_time,
         weight=2.0,
         params={
-            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*ffe"),
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*Foot_Pitch_link"),
             "command_name": "base_velocity",
             "threshold_min": 0.2,
             "threshold_max": 0.5,
@@ -200,27 +200,27 @@ class RewardsCfg:
         func=mdp.feet_slide,
         weight=-0.25,
         params={
-            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*ffe"),
-            "asset_cfg": SceneEntityCfg("robot", body_names=".*ffe"),
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*Foot_Pitch_link"),
+            "asset_cfg": SceneEntityCfg("robot", body_names=".*Foot_Pitch_link"),
         },
     )
     undesired_contacts = RewTerm(
         func=mdp.undesired_contacts,
         weight=-1.0,
-        params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=[".*hfe", ".*haa"]), "threshold": 1.0},
+        params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=[".*Hip_Pitch_link", ".*Hip_Yaw_link"]), "threshold": 1.0},
     )
     joint_deviation_hip = RewTerm(
         func=mdp.joint_deviation_l1,
         weight=-0.1,
-        params={"asset_cfg": SceneEntityCfg("robot", joint_names=[".*HR", ".*HAA"])},
+        params={"asset_cfg": SceneEntityCfg("robot", joint_names=[".*Hip_Roll_joint", ".*Hip_Yaw_joint"])},
     )
     joint_deviation_knee = RewTerm(
         func=mdp.joint_deviation_l1,
         weight=-0.01,
-        params={"asset_cfg": SceneEntityCfg("robot", joint_names=[".*KFE"])},
+        params={"asset_cfg": SceneEntityCfg("robot", joint_names=[".*Knee_Pitch_joint"])},
     )
     # -- optional penalties
-    flat_orientation_l2 = RewTerm(func=mdp.flat_orientation_l2, weight=0.0)
+    flat_orientation_l2 = RewTerm(func=mdp.flat_orientation_l2, weight=0.1)
     dof_pos_limits = RewTerm(func=mdp.joint_pos_limits, weight=0.0)
 
 @configclass
@@ -284,3 +284,4 @@ class BdEnvCfg(ManagerBasedRLEnvCfg):
         # simulation settings
         self.sim.dt = 1 / 120
         self.sim.render_interval = self.decimation
+        

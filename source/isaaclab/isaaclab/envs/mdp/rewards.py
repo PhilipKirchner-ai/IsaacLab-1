@@ -307,3 +307,12 @@ def track_ang_vel_z_exp(
     # compute the error
     ang_vel_error = torch.square(env.command_manager.get_command(command_name)[:, 2] - asset.data.root_ang_vel_b[:, 2])
     return torch.exp(-ang_vel_error / std**2)
+
+
+def penalize_stillness(env:ManagerBasedRLEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    """Penalize if Cassie's torso isn't moving forward."""
+    asset = env.scene[asset_cfg.name]
+    lin_vel = asset.data.root_lin_vel_w[:, :2]  # X and Y velocity
+    speed = torch.norm(lin_vel, dim=1)
+    # Penalize low speed (below threshold)
+    return torch.square(torch.clamp(0.1 - speed, min=0.0))

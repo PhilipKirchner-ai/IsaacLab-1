@@ -14,6 +14,8 @@ from __future__ import annotations
 import torch
 from typing import TYPE_CHECKING
 
+from isaaclab.assets.articulation.articulation import Articulation
+from isaaclab.assets.articulation.articulation import Articulation
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.sensors import ContactSensor
 from isaaclab.utils.math import quat_rotate_inverse, yaw_quat
@@ -104,3 +106,23 @@ def track_ang_vel_z_world_exp(
     asset = env.scene[asset_cfg.name]
     ang_vel_error = torch.square(env.command_manager.get_command(command_name)[:, 2] - asset.data.root_ang_vel_w[:, 2])
     return torch.exp(-ang_vel_error / std**2)
+
+def stillness_penalty_horizontal_velocity(
+    env,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    velocity_threshold: float = 0.05,
+) -> torch.Tensor:
+    # Extract the asset (robot)
+    asset: Articulation = env.scene[asset_cfg.name]
+    
+    # Get base linear velocity in world frame
+    base_lin_vel = asset.data.root_lin_vel_w
+    
+    # Calculate horizontal velocity magnitude (XY plane only, ignore Z)
+    horizontal_velocity = torch.norm(base_lin_vel[:, :2], dim=-1)
+    
+    # Apply penalty when horizontal velocity is below threshold
+    # Using exponential decay: higher penalty as velocity approaches 0
+    penalty = torch.exp(-horizontal_velocity / velocity_threshold)
+    
+    return penalty
