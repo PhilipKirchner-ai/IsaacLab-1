@@ -18,6 +18,7 @@ from isaaclab_tasks.manager_based.locomotion.velocity.velocity_env_cfg import Lo
 from isaaclab_assets.robots.bd import BD_CFG  # isort: skip
 from isaaclab_assets.robots.bd import BD_IMU_CFG # isort: skip
 from isaaclab.sensors import ImuCfg
+from . import bd_rewards
 
 
 @configclass
@@ -52,7 +53,7 @@ class BdRewardsCfg(RewardsCfg):
         weight=-5.0,
         params={"asset_cfg": SceneEntityCfg("robot", joint_names=[".*Neck_Pitch_joint", "Head_Yaw_joint"])},
     )
-    
+
     dof_pos_limits = RewTerm(
         func=mdp.joint_pos_limits,
         weight=-1.0,
@@ -68,16 +69,33 @@ class BdRewardsCfg(RewardsCfg):
         weight=-2.0,
         params={"asset_cfg": SceneEntityCfg("robot", joint_names=["Head_Yaw_joint", ".*Neck_Pitch_joint"])},
     )
+
+    # FIXED: flat_orientation_l2 returns a positive penalty value, so the weight MUST be negative.
+    # It was +15.0 before, which rewarded the robot for tilting (torso/head hanging down).
     root_orientation = RewTerm(
         func=mdp.flat_orientation_l2,
-        weight=15.0,
-        params={"asset_cfg": SceneEntityCfg("robot")}
+        weight=-15.0,
+        params={"asset_cfg": SceneEntityCfg("robot")},
     )
+    # NEW: penalize head tilt separately
+    head_orientation = RewTerm(
+        func=bd_rewards.link_flat_orientation_l2,
+        weight=-5.0,
+        params={"asset_cfg": SceneEntityCfg("robot", body_names=["Head_Yaw_link"])},
+    )
+    # OPTIONAL: uncomment after you measured the real standing height of base_link (flat terrain only)
+    # root_height = RewTerm(
+    #     func=mdp.root_height_l2,
+    #     weight=-10.0,
+    #     params={"target_height": 0.9, "asset_cfg": SceneEntityCfg("robot")},  # <-- 0.9 is a placeholder!
+    # )
+
     stillness_penalty = RewTerm(
         func=mdp.penalize_stillness,
         weight=-20.0,
-        params={"asset_cfg": SceneEntityCfg("robot")}
-)
+        params={"asset_cfg": SceneEntityCfg("robot")},
+    )
+
 
 @configclass
 class BdRoughEnvCfg(LocomotionVelocityRoughEnvCfg):
@@ -92,30 +110,30 @@ class BdRoughEnvCfg(LocomotionVelocityRoughEnvCfg):
         @configclass
         class PolicyCfg(ObservationGroupCfg):
             """Observations for policy group."""
-    
+
             # Base observations - THESE ARE REQUIRED
             base_lin_vel = ObservationTermCfg(func=mdp.base_lin_vel)
             base_ang_vel = ObservationTermCfg(func=mdp.base_ang_vel)
             projected_gravity = ObservationTermCfg(func=mdp.projected_gravity)
             velocity_commands = ObservationTermCfg(
-                func=mdp.generated_commands, 
+                func=mdp.generated_commands,
                 params={"command_name": "base_velocity"}
             )
             joint_pos = ObservationTermCfg(func=mdp.joint_pos_rel)
             joint_vel = ObservationTermCfg(func=mdp.joint_vel_rel)
             actions = ObservationTermCfg(func=mdp.last_action)
-            
+
             # Your IMU observations - ADD AFTER the base observations
             imu_ang_vel = ObservationTermCfg(
                 func=mdp.imu_ang_vel,
                 params={"asset_cfg": SceneEntityCfg("imu_sensor")},
             )
-            
+
             imu_lin_acc = ObservationTermCfg(
                 func=mdp.imu_lin_acc,
                 params={"asset_cfg": SceneEntityCfg("imu_sensor")},
             )
-            
+
             def __post_init__(self):
                 self.enable_corruption = True
                 self.concatenate_terms = True
@@ -131,7 +149,7 @@ class BdRoughEnvCfg(LocomotionVelocityRoughEnvCfg):
         # scene
         self.scene.robot = BD_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
         self.scene.height_scanner.prim_path = "{ENV_REGEX_NS}/Robot/base_link"
-        
+
         # Add IMU sensor to scene - use BD_IMU_CFG which you imported
         self.scene.imu_sensor = BD_IMU_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot/base_link")
 
@@ -156,7 +174,7 @@ class BdRoughEnvCfg(LocomotionVelocityRoughEnvCfg):
         }
 
         # terminations
-        self.terminations.base_contact.params["sensor_cfg"].body_names=["base_link", "Head_Yaw_link", ".*Knee_Pitch_link", ".*Hip_Roll_link"]
+        self.terminations.base_contact.params["sensor_cfg"].body_names = ["base_link", "Head_Yaw_link", ".*Knee_Pitch_link", ".*Hip_Roll_link"]
 
         # rewards
         self.rewards.undesired_contacts = None

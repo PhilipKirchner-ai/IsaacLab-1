@@ -14,7 +14,8 @@ class BdFlatEnvCfg(BdRoughEnvCfg):
         # post init of parent
         super().__post_init__()
         # rewards
-        self.rewards.flat_orientation_l2.weight = -2.5
+        # root_orientation (-15) in BdRewardsCfg already does this job, so disable the duplicate
+        self.rewards.flat_orientation_l2 = None
         self.rewards.feet_air_time.weight = 75.0
         self.rewards.joint_deviation_hip.params["asset_cfg"].joint_names = ["Right_Hip_Yaw_joint", "Left_Hip_Yaw_joint", "Right_Hip_Roll_joint", "Left_Hip_Roll_joint"]
         # change terrain to flat
