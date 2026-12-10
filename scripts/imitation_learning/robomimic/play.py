@@ -1,4 +1,4 @@
-# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
@@ -17,14 +17,10 @@ Args:
     norm_factor_max: If provided, maximum value of the action space normalization factor.
 """
 
-"""Launch Isaac Sim Simulator first."""
-
-
 import argparse
 
-from isaaclab.app import AppLauncher
+from isaaclab.app import add_launcher_args, launch_simulation
 
-# add argparse arguments
 parser = argparse.ArgumentParser(description="Evaluate robomimic policy for Isaac Lab environment.")
 parser.add_argument(
     "--disable_fabric", action="store_true", default=False, help="Disable fabric and use USD I/O operations."
@@ -40,34 +36,24 @@ parser.add_argument(
 parser.add_argument(
     "--norm_factor_max", type=float, default=None, help="Optional: maximum value of the normalization factor."
 )
-parser.add_argument("--enable_pinocchio", default=False, action="store_true", help="Enable Pinocchio.")
 
-
-# append AppLauncher cli args
-AppLauncher.add_app_launcher_args(parser)
-# parse the arguments
-args_cli = parser.parse_args()
-
-if args_cli.enable_pinocchio:
-    # Import pinocchio before AppLauncher to force the use of the version installed by IsaacLab and not the one installed by Isaac Sim
-    # pinocchio is required by the Pink IK controllers and the GR1T2 retargeter
-    import pinocchio  # noqa: F401
-
-# launch omniverse app
-app_launcher = AppLauncher(args_cli)
-simulation_app = app_launcher.app
-
-"""Rest everything follows."""
+add_launcher_args(parser)
+# parse the arguments, forwarding unrecognized ones as Hydra-style task config overrides.
+# ``overrides`` must be passed explicitly to the config parser: this script keeps its own flags in
+# ``sys.argv`` rather than stripping them, so letting Hydra fall back to reading ``sys.argv`` makes it
+# reject them.
+args_cli, hydra_overrides = parser.parse_known_args()
 
 import copy
-import gymnasium as gym
-import torch
+import random
 
+import gymnasium as gym
+import numpy as np
 import robomimic.utils.file_utils as FileUtils
 import robomimic.utils.torch_utils as TorchUtils
+import torch
 
-if args_cli.enable_pinocchio:
-    import isaaclab_tasks.manager_based.manipulation.pick_place  # noqa: F401
+from isaaclab.envs.utils._manual_success import _prepare_success_term
 
 from isaaclab_tasks.utils import parse_env_cfg
 
@@ -78,11 +64,12 @@ def rollout(policy, env, success_term, horizon, device):
     Args:
         policy: The robomimicpolicy to play.
         env: The environment to play in.
+        success_term: The success termination term, evaluated each step to detect task success.
         horizon: The step horizon of each rollout.
         device: The device to run the policy on.
 
     Returns:
-        terminated: Whether the rollout terminated.
+        success: Whether the success termination term was satisfied during the rollout.
         traj: The trajectory of the rollout.
     """
     policy.start_episode()
@@ -100,7 +87,7 @@ def rollout(policy, env, success_term, horizon, device):
             # Process image observations for robomimic inference
             for image_name in env.cfg.image_obs_list:
                 if image_name in obs_dict["policy"].keys():
-                    # Convert from chw uint8 to hwc normalized float
+                    # Convert from hwc uint8 to chw normalized float
                     image = torch.squeeze(obs_dict["policy"][image_name])
                     image = image.permute(2, 0, 1).clone().float()
                     image = image / 255.0
@@ -140,7 +127,13 @@ def rollout(policy, env, success_term, horizon, device):
 def main():
     """Run a trained policy from robomimic with Isaac Lab environment."""
     # parse configuration
-    env_cfg = parse_env_cfg(args_cli.task, device=args_cli.device, num_envs=1, use_fabric=not args_cli.disable_fabric)
+    env_cfg = parse_env_cfg(
+        args_cli.task,
+        device=args_cli.device,
+        num_envs=1,
+        use_fabric=not args_cli.disable_fabric,
+        overrides=hydra_overrides,
+    )
 
     # Set observations to dictionary mode for Robomimic
     env_cfg.observations.policy.concatenate_terms = False
@@ -152,29 +145,37 @@ def main():
     env_cfg.recorders = None
 
     # Extract success checking function
-    success_term = env_cfg.terminations.success
-    env_cfg.terminations.success = None
+    success_term = _prepare_success_term(env_cfg)
 
+    # Launch the runtime the task needs. Camera rendering is only enabled for tasks that declare Kit
+    # camera sensors, so policies trained on low-dimensional observations do not pay for the RTX renderer.
+    with launch_simulation(env_cfg, args_cli):
+        run_policy(env_cfg, success_term)
+
+
+def run_policy(env_cfg, success_term):
+    """Create the environment and evaluate the policy rollouts."""
     # Create environment
     env = gym.make(args_cli.task, cfg=env_cfg).unwrapped
 
     # Set seed
     torch.manual_seed(args_cli.seed)
+    np.random.seed(args_cli.seed)
+    random.seed(args_cli.seed)
     env.seed(args_cli.seed)
 
     # Acquire device
     device = TorchUtils.get_torch_device(try_to_use_cuda=True)
 
-    # Load policy
-    policy, _ = FileUtils.policy_from_checkpoint(ckpt_path=args_cli.checkpoint, device=device, verbose=True)
-
-    # Run policy
-    results = []
-    for trial in range(args_cli.num_rollouts):
-        print(f"[INFO] Starting trial {trial}")
-        terminated, traj = rollout(policy, env, success_term, args_cli.horizon, device)
-        results.append(terminated)
-        print(f"[INFO] Trial {trial}: {terminated}\n")
+    with torch.inference_mode():
+        # Run policy
+        results = []
+        for trial in range(args_cli.num_rollouts):
+            print(f"[INFO] Starting trial {trial}")
+            policy, _ = FileUtils.policy_from_checkpoint(ckpt_path=args_cli.checkpoint, device=device)
+            terminated, traj = rollout(policy, env, success_term, args_cli.horizon, device)
+            results.append(terminated)
+            print(f"[INFO] Trial {trial}: {terminated}\n")
 
     print(f"\nSuccessful trials: {results.count(True)}, out of {len(results)} trials")
     print(f"Success rate: {results.count(True) / len(results)}")
@@ -184,7 +185,4 @@ def main():
 
 
 if __name__ == "__main__":
-    # run the main function
     main()
-    # close sim app
-    simulation_app.close()

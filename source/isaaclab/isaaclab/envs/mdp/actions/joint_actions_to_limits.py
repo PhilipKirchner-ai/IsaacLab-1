@@ -1,25 +1,28 @@
-# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
 from __future__ import annotations
 
-import torch
+import logging
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-import omni.log
+import torch
 
 import isaaclab.utils.math as math_utils
 import isaaclab.utils.string as string_utils
 from isaaclab.assets.articulation import Articulation
 from isaaclab.managers.action_manager import ActionTerm
+from isaaclab.utils import index_fill_
 
 if TYPE_CHECKING:
-    from isaaclab.envs import ManagerBasedEnv
-
+    from ... import ManagerBasedEnv
+    from ...utils.io_descriptors import GenericActionIODescriptor
     from . import actions_cfg
+
+logger = logging.getLogger(__name__)
 
 
 class JointPositionToLimitsAction(ActionTerm):
@@ -38,6 +41,8 @@ class JointPositionToLimitsAction(ActionTerm):
     The processed actions are then sent as position commands to the articulation's joints.
     """
 
+    is_graphable = True
+
     cfg: actions_cfg.JointPositionToLimitsActionCfg
     """The configuration of the action term."""
     _asset: Articulation
@@ -52,16 +57,19 @@ class JointPositionToLimitsAction(ActionTerm):
         super().__init__(cfg, env)
 
         # resolve the joints over which the action term is applied
-        self._joint_ids, self._joint_names = self._asset.find_joints(self.cfg.joint_names)
-        self._num_joints = len(self._joint_ids)
+        joint_ids, self._joint_names = self._asset.find_joints(
+            self.cfg.joint_names, preserve_order=cfg.preserve_order, as_proxy=True
+        )
+        self._num_joints = len(joint_ids)
+        self._joint_ids = joint_ids.torch
         # log the resolved joint names for debugging
-        omni.log.info(
+        logger.info(
             f"Resolved joint names for the action term {self.__class__.__name__}:"
             f" {self._joint_names} [{self._joint_ids}]"
         )
 
         # Avoid indexing across all joints for efficiency
-        if self._num_joints == self._asset.num_joints:
+        if self._num_joints == self._asset.num_joints and not cfg.preserve_order:
             self._joint_ids = slice(None)
 
         # create tensors for raw and processed actions
@@ -74,17 +82,22 @@ class JointPositionToLimitsAction(ActionTerm):
         elif isinstance(cfg.scale, dict):
             self._scale = torch.ones(self.num_envs, self.action_dim, device=self.device)
             # resolve the dictionary config
-            index_list, _, value_list = string_utils.resolve_matching_names_values(self.cfg.scale, self._joint_names)
+            index_list, _, value_list = string_utils.resolve_matching_names_values(
+                self.cfg.scale, self._joint_names, preserve_order=cfg.preserve_order
+            )
             self._scale[:, index_list] = torch.tensor(value_list, device=self.device)
         else:
             raise ValueError(f"Unsupported scale type: {type(cfg.scale)}. Supported types are float and dict.")
+
         # parse clip
         if self.cfg.clip is not None:
             if isinstance(cfg.clip, dict):
                 self._clip = torch.tensor([[-float("inf"), float("inf")]], device=self.device).repeat(
                     self.num_envs, self.action_dim, 1
                 )
-                index_list, _, value_list = string_utils.resolve_matching_names_values(self.cfg.clip, self._joint_names)
+                index_list, _, value_list = string_utils.resolve_matching_names_values(
+                    self.cfg.clip, self._joint_names, preserve_order=cfg.preserve_order
+                )
                 self._clip[:, index_list] = torch.tensor(value_list, device=self.device)
             else:
                 raise ValueError(f"Unsupported clip type: {type(cfg.clip)}. Supported types are dict.")
@@ -105,6 +118,37 @@ class JointPositionToLimitsAction(ActionTerm):
     def processed_actions(self) -> torch.Tensor:
         return self._processed_actions
 
+    @property
+    def IO_descriptor(self) -> GenericActionIODescriptor:
+        """The IO descriptor of the action term.
+
+        This descriptor is used to describe the action term of the joint position to limits action.
+        It adds the following information to the base descriptor:
+        - joint_names: The names of the joints.
+        - scale: The scale of the action term.
+        - offset: The offset of the action term.
+        - clip: The clip of the action term.
+
+        Returns:
+            The IO descriptor of the action term.
+        """
+        super().IO_descriptor
+        self._IO_descriptor.shape = (self.action_dim,)
+        self._IO_descriptor.dtype = str(self.raw_actions.dtype)
+        self._IO_descriptor.action_type = "JointAction"
+        self._IO_descriptor.joint_names = self._joint_names
+        self._IO_descriptor.scale = self._scale
+        # This seems to be always [4xNum_joints] IDK why. Need to check.
+        if isinstance(self._offset, torch.Tensor):
+            self._IO_descriptor.offset = self._offset[0].detach().cpu().numpy().tolist()
+        else:
+            self._IO_descriptor.offset = self._offset
+        if self.cfg.clip is not None:
+            self._IO_descriptor.clip = self._clip
+        else:
+            self._IO_descriptor.clip = None
+        return self._IO_descriptor
+
     """
     Operations.
     """
@@ -112,12 +156,10 @@ class JointPositionToLimitsAction(ActionTerm):
     def process_actions(self, actions: torch.Tensor):
         # store the raw actions
         self._raw_actions[:] = actions
-        # apply affine transformations
-        self._processed_actions = self._raw_actions * self._scale
+        # apply affine transformations in place: a recorded apply_actions reads this buffer
+        self._processed_actions[:] = self._raw_actions * self._scale
         if self.cfg.clip is not None:
-            self._processed_actions = torch.clamp(
-                self._processed_actions, min=self._clip[:, :, 0], max=self._clip[:, :, 1]
-            )
+            self._processed_actions.clamp_(min=self._clip[:, :, 0], max=self._clip[:, :, 1])
         # rescale the position targets if configured
         # this is useful when the input actions are in the range [-1, 1]
         if self.cfg.rescale_to_limits:
@@ -126,17 +168,17 @@ class JointPositionToLimitsAction(ActionTerm):
             # rescale within the joint limits
             actions = math_utils.unscale_transform(
                 actions,
-                self._asset.data.soft_joint_pos_limits[:, self._joint_ids, 0],
-                self._asset.data.soft_joint_pos_limits[:, self._joint_ids, 1],
+                self._asset.data.soft_joint_pos_limits.torch[:, self._joint_ids, 0],
+                self._asset.data.soft_joint_pos_limits.torch[:, self._joint_ids, 1],
             )
             self._processed_actions[:] = actions[:]
 
     def apply_actions(self):
         # set position targets
-        self._asset.set_joint_position_target(self.processed_actions, joint_ids=self._joint_ids)
+        self._asset.set_joint_position_target_index(target=self.processed_actions, joint_ids=self._joint_ids)
 
     def reset(self, env_ids: Sequence[int] | None = None) -> None:
-        self._raw_actions[env_ids] = 0.0
+        index_fill_(self._raw_actions, env_ids, 0.0)
 
 
 class EMAJointPositionToLimitsAction(JointPositionToLimitsAction):
@@ -149,7 +191,9 @@ class EMAJointPositionToLimitsAction(JointPositionToLimitsAction):
 
     .. math::
 
-        \text{applied action} = \alpha \times \text{processed actions} + (1 - \alpha) \times \text{previous applied action}
+        \text{applied action} =
+            \alpha \times \text{processed actions} +
+            (1 - \alpha) \times \text{previous applied action}
 
     where :math:`\alpha` is the weight for the moving average, :math:`\text{processed actions}` are the
     processed actions, and :math:`\text{previous action}` is the previous action that was applied to the articulation's
@@ -160,6 +204,8 @@ class EMAJointPositionToLimitsAction(JointPositionToLimitsAction):
 
     On reset, the previous action is initialized to the current joint positions of the articulation's joints.
     """
+
+    is_graphable = True
 
     cfg: actions_cfg.EMAJointPositionToLimitsActionCfg
     """The configuration of the action term."""
@@ -195,15 +241,41 @@ class EMAJointPositionToLimitsAction(JointPositionToLimitsAction):
         # initialize the previous targets
         self._prev_applied_actions = torch.zeros_like(self.processed_actions)
 
-    def reset(self, env_ids: Sequence[int] | None = None) -> None:
-        # check if specific environment ids are provided
+    @property
+    def IO_descriptor(self) -> GenericActionIODescriptor:
+        """The IO descriptor of the action term.
+
+        This descriptor is used to describe the action term of the EMA joint position to limits action.
+        It adds the following information to the base descriptor:
+        - joint_names: The names of the joints.
+        - scale: The scale of the action term.
+        - offset: The offset of the action term.
+        - clip: The clip of the action term.
+        - alpha: The moving average weight.
+
+        Returns:
+            The IO descriptor of the action term.
+        """
+        super().IO_descriptor
+        if isinstance(self._alpha, float):
+            self._IO_descriptor.alpha = self._alpha
+        elif isinstance(self._alpha, torch.Tensor):
+            self._IO_descriptor.alpha = self._alpha[0].detach().cpu().numpy().tolist()
+        else:
+            raise ValueError(
+                f"Unsupported moving average weight type: {type(self._alpha)}. Supported types are float and"
+                " torch.Tensor."
+            )
+        return self._IO_descriptor
+
+    def reset(self, env_ids: Sequence[int] | slice | None = None) -> None:
         if env_ids is None:
             env_ids = slice(None)
-        else:
-            env_ids = env_ids[:, None]
         super().reset(env_ids)
-        # reset history to current joint positions
-        self._prev_applied_actions[env_ids, :] = self._asset.data.joint_pos[env_ids, self._joint_ids]
+        env_index = env_ids
+        if isinstance(env_ids, torch.Tensor) and not isinstance(self._joint_ids, slice):
+            env_index = env_ids[:, None]
+        self._prev_applied_actions[env_ids] = self._asset.data.joint_pos.torch[env_index, self._joint_ids]
 
     def process_actions(self, actions: torch.Tensor):
         # apply affine transformations
@@ -214,8 +286,8 @@ class EMAJointPositionToLimitsAction(JointPositionToLimitsAction):
         # clamp the targets
         self._processed_actions[:] = torch.clamp(
             ema_actions,
-            self._asset.data.soft_joint_pos_limits[:, self._joint_ids, 0],
-            self._asset.data.soft_joint_pos_limits[:, self._joint_ids, 1],
+            self._asset.data.soft_joint_pos_limits.torch[:, self._joint_ids, 0],
+            self._asset.data.soft_joint_pos_limits.torch[:, self._joint_ids, 1],
         )
         # update previous targets
         self._prev_applied_actions[:] = self._processed_actions[:]

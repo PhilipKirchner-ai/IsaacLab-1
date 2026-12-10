@@ -1,42 +1,30 @@
+:orphan:
+
 Mastering Omniverse for Robotics
 ================================
 
-NVIDIA Omniverse offers a large suite of tools for 3D content workflows.
-There are three main components (relevant to robotics) in Omniverse:
+.. note::
 
--  **USD Composer**: This is based on a novel file format (Universal Scene
-   Description) from the animation (originally Pixar) community that is
-   used in Omniverse
--  **PhysX SDK**: This is the main physics engine behind Omniverse that
-   leverages GPU-based parallelization for massive scenes
--  **RTX-enabled Renderer**: This uses ray-tracing kernels in NVIDIA RTX
-   GPUs for real-time physically-based rendering
+   Isaac Lab's Isaac Sim / Omniverse Kit path is deprecated in 3.1 and will be removed in 3.2.
+   This page is retained as a reference for existing Kit authoring workflows and OpenUSD concepts.
+   For standalone workflows, use :doc:`import_new_asset` and :doc:`/source/concepts/schema_cfgs`.
 
-Of these, the first two require a deeper understanding to start working
-with Omniverse and its constituent applications (Isaac Sim and Isaac Lab).
+These resources cover USD scene authoring and PhysX setup in Omniverse tools.
+They are useful when preparing assets for Isaac Lab or working in Isaac Sim. For
+Isaac Lab's physics configuration interface, see :doc:`/source/concepts/schema_cfgs`.
 
-The main things to learn:
+The topics include:
 
--  How to use the Composer GUI efficiently?
--  What are USD prims and schemas?
--  How do you compose a USD scene?
--  What is the difference between references and payloads in USD?
--  What is meant by scene-graph instancing?
--  How to apply PhysX schemas on prims? What all schemas are possible?
--  How to write basic operations in USD for creating prims and modifying
-   their attributes?
-
+- Navigating USD Composer and editing scenes.
+- USD prims, schemas, references, payloads, and instancing.
+- Applying PhysX schemas to prims.
+- Creating prims and changing their attributes through Python.
 
 Part 1: Using USD Composer
 --------------------------
 
-While several `video
-tutorials <https://www.youtube.com/@NVIDIA-Studio>`__ and
-`documentation <https://docs.omniverse.nvidia.com/>`__ exist
-out there on NVIDIA Omniverse, going through all of them would take an
-extensive amount of time and effort. Thus, we have curated these
-resources to guide you through using Omniverse, specifically for
-robotics.
+Start with the introductions, then choose the resources for the asset or scene
+you are preparing.
 
 Introduction to Omniverse and USD
 
@@ -68,7 +56,7 @@ Importing assets
 
 -  `Omniverse Create - Importing FBX Files \| NVIDIA Omniverse Tutorials <https://youtu.be/dQI0OpzfVHw>`__
 -  `Omniverse Asset Importer <https://docs.omniverse.nvidia.com/extensions/latest/ext_asset-importer.html>`__
--  `Isaac Sim URDF impoter <https://docs.isaacsim.omniverse.nvidia.com/latest/robot_setup/ext_isaacsim_asset_importer_urdf.html>`__
+-  `Isaac Sim URDF impoter <https://docs.isaacsim.omniverse.nvidia.com/latest/importer_exporter/ext_isaacsim_asset_importer_urdf.html>`__
 
 
 Part 2: Scripting in Omniverse
@@ -119,6 +107,5 @@ Part 3: More Resources
 
 - `Omniverse Glossary of Terms <https://docs.isaacsim.omniverse.nvidia.com/latest/reference_material/reference_glossary.html>`__
 - `Omniverse Code Samples <https://docs.omniverse.nvidia.com/dev-guide/latest/programmer_ref.html>`__
-- `PhysX Collider Compatibility <https://docs.omniverse.nvidia.com/extensions/latest/ext_physics/rigid-bodies.html#collidercompatibility>`__
 - `PhysX Limitations <https://docs.isaacsim.omniverse.nvidia.com/latest/physics/physics_resources.html>`__
 - `PhysX Documentation <https://nvidia-omniverse.github.io/PhysX/physx/>`__.

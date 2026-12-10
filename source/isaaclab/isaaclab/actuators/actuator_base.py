@@ -1,20 +1,87 @@
-# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
 from __future__ import annotations
 
-import torch
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, ClassVar
 
-import isaaclab.utils.string as string_utils
-from isaaclab.utils.types import ArticulationActions
+import torch
+import warp as wp
+
+from ..utils import string as string_utils
+from ..utils.types import ArticulationActions
 
 if TYPE_CHECKING:
-    from .actuator_cfg import ActuatorBaseCfg
+    from .actuator_base_cfg import ActuatorBaseCfg
+
+
+def resolve_joint_parameter(
+    cfg_value: float | dict[str, float] | None,
+    default_value: float | torch.Tensor | None,
+    joint_names: list[str],
+    num_envs: int,
+    device: str,
+) -> torch.Tensor:
+    """Resolve one group-shaped joint parameter from configuration and defaults.
+
+    The single source of joint-parameter resolution semantics, shared by the actuator
+    models and by :class:`~isaaclab.actuators.ActuatorCollection` when it resolves the
+    construction-time joint properties.
+
+    Args:
+        cfg_value: The parameter value from the configuration, a scalar or a
+            joint-name-pattern dictionary. If None, then the default value is used.
+        default_value: The default value, a scalar or a ``(num_envs, len(joint_names))``
+            tensor. If it is also None, then an error is raised.
+        joint_names: The group's joint names, defining the column order.
+        num_envs: Number of articulation instances.
+        device: Torch device string.
+
+    Returns:
+        The resolved parameter value, shape ``(num_envs, len(joint_names))``.
+
+    Raises:
+        TypeError: If the parameter or default value is not of the expected type.
+        ValueError: If both values are None, or the default tensor has the wrong shape.
+    """
+    num_joints = len(joint_names)
+    param = torch.zeros(num_envs, num_joints, device=device)
+    if cfg_value is not None:
+        if isinstance(cfg_value, (float, int, dict)):
+            dense_values = string_utils._resolve_matching_values_dense(cfg_value, joint_names)
+            param[:] = torch.tensor(dense_values, dtype=torch.float, device=device)
+        else:
+            raise TypeError(
+                f"Invalid type for parameter value: {type(cfg_value)} for "
+                + f"actuator on joints {joint_names}. Expected float or dict."
+            )
+    elif default_value is not None:
+        if isinstance(default_value, (float, int)):
+            # if float, then use the same value for all joints
+            param[:] = float(default_value)
+        elif isinstance(default_value, torch.Tensor):
+            # if tensor, then use the same tensor for all joints
+            if default_value.shape == (num_envs, num_joints):
+                param = default_value.float()
+            else:
+                raise ValueError(
+                    "Invalid default value tensor shape.\n"
+                    f"Got: {default_value.shape}\n"
+                    f"Expected: {(num_envs, num_joints)}"
+                )
+        else:
+            raise TypeError(
+                f"Invalid type for default value: {type(default_value)} for "
+                + f"actuator on joints {joint_names}. Expected float or Tensor."
+            )
+    else:
+        raise ValueError("The parameter value is None and no default value is provided.")
+
+    return param
 
 
 class ActuatorBase(ABC):
@@ -42,57 +109,38 @@ class ActuatorBase(ABC):
     If a class inherits from :class:`ImplicitActuator`, then this flag should be set to :obj:`True`.
     """
 
+    capturable: ClassVar[bool] = False
+    """Whether :meth:`compute` and :meth:`reset` with an ``env_mask`` can be recorded into a CUDA graph and replayed.
+
+    They must then not synchronize with the host, nor draw from Torch's random generators, which cannot record their
+    draws when Torch joins the capture on the capturing stream. Environments that replay their steps as
+    graphs with Torch work inside them, such as MDP2's, accept only such actuators. Unlike
+    :attr:`~isaaclab.actuators.ActuatorCollection.is_graphable`, Torch models qualify. An instance turns it off when it
+    cannot be recorded, such as a network actuator that Torch runs (a TorchScript file).
+    """
+
     computed_effort: torch.Tensor
-    """The computed effort for the actuator group. Shape is (num_envs, num_joints)."""
+    """The computed effort [N or N·m, depending on joint type] for the actuator group.
+
+    Shape is (num_envs, num_joints).
+    """
 
     applied_effort: torch.Tensor
-    """The applied effort for the actuator group. Shape is (num_envs, num_joints).
+    """The applied effort [N or N·m, depending on joint type] for the actuator group.
+
+    Shape is (num_envs, num_joints).
 
     This is the effort obtained after clipping the :attr:`computed_effort` based on the
     actuator characteristics.
     """
 
-    effort_limit: torch.Tensor
-    """The effort limit for the actuator group. Shape is (num_envs, num_joints).
+    actuator_velocity_limit: torch.Tensor
+    """The actuator velocity limit [m/s or rad/s, depending on joint type]. Shape is (num_envs, num_joints).
 
-    For implicit actuators, the :attr:`effort_limit` and :attr:`effort_limit_sim` are the same.
-    """
-
-    effort_limit_sim: torch.Tensor
-    """The effort limit for the actuator group in the simulation. Shape is (num_envs, num_joints).
-
-    For implicit actuators, the :attr:`effort_limit` and :attr:`effort_limit_sim` are the same.
-    """
-
-    velocity_limit: torch.Tensor
-    """The velocity limit for the actuator group. Shape is (num_envs, num_joints).
-
-    For implicit actuators, the :attr:`velocity_limit` and :attr:`velocity_limit_sim` are the same.
-    """
-
-    velocity_limit_sim: torch.Tensor
-    """The velocity limit for the actuator group in the simulation. Shape is (num_envs, num_joints).
-
-    For implicit actuators, the :attr:`velocity_limit` and :attr:`velocity_limit_sim` are the same.
-    """
-
-    stiffness: torch.Tensor
-    """The stiffness (P gain) of the PD controller. Shape is (num_envs, num_joints)."""
-
-    damping: torch.Tensor
-    """The damping (D gain) of the PD controller. Shape is (num_envs, num_joints)."""
-
-    armature: torch.Tensor
-    """The armature of the actuator joints. Shape is (num_envs, num_joints)."""
-
-    friction: torch.Tensor
-    """The joint friction of the actuator joints. Shape is (num_envs, num_joints)."""
-
-    _DEFAULT_MAX_EFFORT_SIM: ClassVar[float] = 1.0e9
-    """The default maximum effort for the actuator joints in the simulation. Defaults to 1.0e9.
-
-    If the :attr:`ActuatorBaseCfg.effort_limit_sim` is not specified and the actuator is an explicit
-    actuator, then this value is used.
+    The peak velocity of the actuated joint (the actuator's rated speed reflected at the joint,
+    after any gearbox). Feeds the articulation data buffers (e.g. soft joint velocity limits) and
+    explicit-model effort clipping; it is not pushed to the physics solver. Defaults to
+    ``joint_velocity_limit`` when only the solver constraint is configured.
     """
 
     def __init__(
@@ -102,12 +150,8 @@ class ActuatorBase(ABC):
         joint_ids: slice | torch.Tensor,
         num_envs: int,
         device: str,
-        stiffness: torch.Tensor | float = 0.0,
-        damping: torch.Tensor | float = 0.0,
-        armature: torch.Tensor | float = 0.0,
-        friction: torch.Tensor | float = 0.0,
-        effort_limit: torch.Tensor | float = torch.inf,
-        velocity_limit: torch.Tensor | float = torch.inf,
+        actuator_effort_limit: torch.Tensor | float | None = None,
+        actuator_velocity_limit: torch.Tensor | float | None = None,
     ):
         """Initialize the actuator.
 
@@ -115,8 +159,7 @@ class ActuatorBase(ABC):
         are not specified in the configuration, then their values provided in the constructor are used.
 
         .. note::
-            The values in the constructor are typically obtained through the USD schemas corresponding
-            to the joints in the actuator model.
+            The constructor defaults are typically read from the backend's authored joint properties.
 
         Args:
             cfg: The configuration of the actuator model.
@@ -125,17 +168,11 @@ class ActuatorBase(ABC):
                 the joints in the articulation are part of the group.
             num_envs: Number of articulations in the view.
             device: Device used for processing.
-            stiffness: The default joint stiffness (P gain). Defaults to 0.0.
+            actuator_effort_limit: Default actuator-model effort clipping limit
+                [N or N·m, depending on joint type]. Defaults to infinity.
                 If a tensor, then the shape is (num_envs, num_joints).
-            damping: The default joint damping (D gain). Defaults to 0.0.
-                If a tensor, then the shape is (num_envs, num_joints).
-            armature: The default joint armature. Defaults to 0.0.
-                If a tensor, then the shape is (num_envs, num_joints).
-            friction: The default joint friction. Defaults to 0.0.
-                If a tensor, then the shape is (num_envs, num_joints).
-            effort_limit: The default effort limit. Defaults to infinity.
-                If a tensor, then the shape is (num_envs, num_joints).
-            velocity_limit: The default velocity limit. Defaults to infinity.
+            actuator_velocity_limit: Default actuator velocity limit
+                [m/s or rad/s, depending on joint type]. Defaults to infinity.
                 If a tensor, then the shape is (num_envs, num_joints).
         """
         # save parameters
@@ -145,34 +182,29 @@ class ActuatorBase(ABC):
         self._joint_names = joint_names
         self._joint_indices = joint_ids
 
-        # For explicit models, we do not want to enforce the effort limit through the solver
-        # (unless it is explicitly set)
-        if not self.is_implicit_model and self.cfg.effort_limit_sim is None:
-            self.cfg.effort_limit_sim = self._DEFAULT_MAX_EFFORT_SIM
-
-        # parse joint stiffness and damping
-        self.stiffness = self._parse_joint_parameter(self.cfg.stiffness, stiffness)
-        self.damping = self._parse_joint_parameter(self.cfg.damping, damping)
-        # parse joint armature and friction
-        self.armature = self._parse_joint_parameter(self.cfg.armature, armature)
-        self.friction = self._parse_joint_parameter(self.cfg.friction, friction)
-        # parse joint limits
-        # -- velocity
-        self.velocity_limit_sim = self._parse_joint_parameter(self.cfg.velocity_limit_sim, velocity_limit)
-        self.velocity_limit = self._parse_joint_parameter(self.cfg.velocity_limit, self.velocity_limit_sim)
-        # -- effort
-        self.effort_limit_sim = self._parse_joint_parameter(self.cfg.effort_limit_sim, effort_limit)
-        self.effort_limit = self._parse_joint_parameter(self.cfg.effort_limit, self.effort_limit_sim)
-
         # create commands buffers for allocation
         self.computed_effort = torch.zeros(self._num_envs, self.num_joints, device=self._device)
         self.applied_effort = torch.zeros_like(self.computed_effort)
+
+        # parse the actuator-model limits. Implicit models expose their effort limit as a live
+        # projection of the articulation joint effort limit instead of a local buffer.
+        if not self.is_implicit_model:
+            if actuator_effort_limit is None:
+                actuator_effort_limit = torch.inf
+            self.actuator_effort_limit = resolve_joint_parameter(
+                self.cfg.actuator_effort_limit, actuator_effort_limit, joint_names, num_envs, device
+            )
+        if actuator_velocity_limit is None:
+            actuator_velocity_limit = torch.inf
+        self.actuator_velocity_limit = resolve_joint_parameter(
+            self.cfg.actuator_velocity_limit, actuator_velocity_limit, joint_names, num_envs, device
+        )
 
     def __str__(self) -> str:
         """Returns: A string representation of the actuator group."""
         # resolve joint indices for printing
         joint_indices = self.joint_indices
-        if joint_indices == slice(None):
+        if isinstance(joint_indices, slice):
             joint_indices = list(range(self.num_joints))
         # resolve model type (implicit or explicit)
         model_type = "implicit" if self.is_implicit_model else "explicit"
@@ -215,11 +247,14 @@ class ActuatorBase(ABC):
     """
 
     @abstractmethod
-    def reset(self, env_ids: Sequence[int]):
+    def reset(self, env_ids: Sequence[int] | slice | None = None, env_mask: wp.array | None = None) -> None:
         """Reset the internals within the group.
 
         Args:
-            env_ids: List of environment IDs to reset.
+            env_ids: Environment indices or a slice to reset. Defaults to None, which resets all environments.
+            env_mask: Boolean mask of the environments to reset. Shape is (num_envs,). Takes precedence over
+                ``env_ids``; implementations must leave the unselected environments unchanged and must not
+                synchronize the device. Defaults to None.
         """
         raise NotImplementedError
 
@@ -246,73 +281,17 @@ class ActuatorBase(ABC):
     Helper functions.
     """
 
-    def _parse_joint_parameter(
-        self, cfg_value: float | dict[str, float] | None, default_value: float | torch.Tensor | None
-    ) -> torch.Tensor:
-        """Parse the joint parameter from the configuration.
+    def _clip_effort(self, effort: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        """Clip the desired effort using actuator effort limits.
+
+        Model-specific inputs are handled by subclasses.
 
         Args:
-            cfg_value: The parameter value from the configuration. If None, then use the default value.
-            default_value: The default value to use if the parameter is None. If it is also None,
-                then an error is raised.
+            effort: The effort to clip [N or N·m, depending on joint type].
+            *args: Model-specific positional inputs. Unused by the base implementation.
+            **kwargs: Model-specific keyword inputs. Unused by the base implementation.
 
         Returns:
-            The parsed parameter value.
-
-        Raises:
-            TypeError: If the parameter value is not of the expected type.
-            TypeError: If the default value is not of the expected type.
-            ValueError: If the parameter value is None and no default value is provided.
-            ValueError: If the default value tensor is the wrong shape.
+            The clipped effort [N or N·m, depending on joint type].
         """
-        # create parameter buffer
-        param = torch.zeros(self._num_envs, self.num_joints, device=self._device)
-        # parse the parameter
-        if cfg_value is not None:
-            if isinstance(cfg_value, (float, int)):
-                # if float, then use the same value for all joints
-                param[:] = float(cfg_value)
-            elif isinstance(cfg_value, dict):
-                # if dict, then parse the regular expression
-                indices, _, values = string_utils.resolve_matching_names_values(cfg_value, self.joint_names)
-                # note: need to specify type to be safe (e.g. values are ints, but we want floats)
-                param[:, indices] = torch.tensor(values, dtype=torch.float, device=self._device)
-            else:
-                raise TypeError(
-                    f"Invalid type for parameter value: {type(cfg_value)} for "
-                    + f"actuator on joints {self.joint_names}. Expected float or dict."
-                )
-        elif default_value is not None:
-            if isinstance(default_value, (float, int)):
-                # if float, then use the same value for all joints
-                param[:] = float(default_value)
-            elif isinstance(default_value, torch.Tensor):
-                # if tensor, then use the same tensor for all joints
-                if default_value.shape == (self._num_envs, self.num_joints):
-                    param = default_value.float()
-                else:
-                    raise ValueError(
-                        "Invalid default value tensor shape.\n"
-                        f"Got: {default_value.shape}\n"
-                        f"Expected: {(self._num_envs, self.num_joints)}"
-                    )
-            else:
-                raise TypeError(
-                    f"Invalid type for default value: {type(default_value)} for "
-                    + f"actuator on joints {self.joint_names}. Expected float or Tensor."
-                )
-        else:
-            raise ValueError("The parameter value is None and no default value is provided.")
-
-        return param
-
-    def _clip_effort(self, effort: torch.Tensor) -> torch.Tensor:
-        """Clip the desired torques based on the motor limits.
-
-        Args:
-            desired_torques: The desired torques to clip.
-
-        Returns:
-            The clipped torques.
-        """
-        return torch.clip(effort, min=-self.effort_limit, max=self.effort_limit)
+        return torch.clip(effort, min=-self.actuator_effort_limit, max=self.actuator_effort_limit)

@@ -1,28 +1,16 @@
-# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Launch Isaac Sim Simulator first."""
-
 import argparse
 
 parser = argparse.ArgumentParser(description="Generate terrains using trimesh")
-parser.add_argument(
-    "--headless", action="store_true", default=False, help="Don't create a window to display each output."
-)
+parser.add_argument("--visualize", action="store_true", help="Open a window to display each output.")
 args_cli = parser.parse_args()
 
-from isaaclab.app import AppLauncher
-
-# launch omniverse app
-# note: we only need to do this because of `TerrainImporter` which uses Omniverse functions
-simulation_app = AppLauncher(headless=True).app
-
-"""Rest everything follows."""
-
-import argparse
 import os
+
 import trimesh
 
 import isaaclab.terrains.trimesh as mesh_gen
@@ -340,7 +328,7 @@ def test_repeated_objects_terrain(
         cfg = mesh_gen.MeshRepeatedPyramidsTerrainCfg(
             size=(8.0, 8.0),
             platform_width=1.5,
-            max_height_noise=0.5,
+            abs_height_noise=(-0.5, 0.5),
             object_params_start=mesh_gen.MeshRepeatedPyramidsTerrainCfg.ObjectCfg(
                 num_objects=40, height=0.05, radius=0.6, max_yx_angle=0.0, degrees=True
             ),
@@ -352,7 +340,7 @@ def test_repeated_objects_terrain(
         cfg = mesh_gen.MeshRepeatedBoxesTerrainCfg(
             size=(8.0, 8.0),
             platform_width=1.5,
-            max_height_noise=0.5,
+            abs_height_noise=(-0.5, 0.5),
             object_params_start=mesh_gen.MeshRepeatedBoxesTerrainCfg.ObjectCfg(
                 num_objects=40, height=0.05, size=(0.6, 0.6), max_yx_angle=0.0, degrees=True
             ),
@@ -364,7 +352,7 @@ def test_repeated_objects_terrain(
         cfg = mesh_gen.MeshRepeatedCylindersTerrainCfg(
             size=(8.0, 8.0),
             platform_width=1.5,
-            max_height_noise=0.5,
+            abs_height_noise=(-0.5, 0.5),
             object_params_start=mesh_gen.MeshRepeatedCylindersTerrainCfg.ObjectCfg(
                 num_objects=40, height=0.05, radius=0.6, max_yx_angle=0.0, degrees=True
             ),
@@ -405,7 +393,7 @@ def main():
     if not os.path.exists(output_dir):
         os.makedirs(output_dir, exist_ok=True)
     # Read headless mode
-    headless = args_cli.headless
+    headless = not args_cli.visualize
     # generate terrains
     test_flat_terrain(difficulty=0.0, output_dir=output_dir, headless=headless)
     test_pyramid_stairs_terrain(difficulty=0.75, holes=False, output_dir=output_dir, headless=headless)
@@ -424,7 +412,5 @@ def main():
 
 
 if __name__ == "__main__":
-    # run the main function
+    # note: terrain generation is pure Python (trimesh), so no simulation runtime is launched
     main()
-    # close sim app
-    simulation_app.close()

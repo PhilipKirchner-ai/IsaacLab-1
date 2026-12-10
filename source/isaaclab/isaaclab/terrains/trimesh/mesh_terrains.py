@@ -1,4 +1,4 @@
-# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
@@ -7,11 +7,13 @@
 
 from __future__ import annotations
 
+import math
+from typing import TYPE_CHECKING
+
 import numpy as np
 import scipy.spatial.transform as tf
 import torch
 import trimesh
-from typing import TYPE_CHECKING
 
 from .utils import *  # noqa: F401, F403
 from .utils import make_border, make_plane
@@ -39,11 +41,8 @@ def flat_terrain(
     Returns:
         A tuple containing the tri-mesh of the terrain and the origin of the terrain (in m).
     """
-    # compute the position of the terrain
     origin = (cfg.size[0] / 2.0, cfg.size[1] / 2.0, 0.0)
-    # compute the vertices of the terrain
     plane_mesh = make_plane(cfg.size, 0.0, center_zero=False)
-    # return the tri-mesh and the position
     return [plane_mesh], np.array(origin)
 
 
@@ -103,11 +102,8 @@ def pyramid_stairs_terrain(
             box_size = (cfg.platform_width, cfg.platform_width)
         else:
             box_size = (terrain_size[0] - 2 * k * cfg.step_width, terrain_size[1] - 2 * k * cfg.step_width)
-        # compute the quantities of the box
-        # -- location
         box_z = terrain_center[2] + k * step_height / 2.0
         box_offset = (k + 0.5) * cfg.step_width
-        # -- dimensions
         box_height = (k + 2) * step_height
         # generate the boxes
         # top/bottom
@@ -204,11 +200,8 @@ def inverted_pyramid_stairs_terrain(
             box_size = (cfg.platform_width, cfg.platform_width)
         else:
             box_size = (terrain_size[0] - 2 * k * cfg.step_width, terrain_size[1] - 2 * k * cfg.step_width)
-        # compute the quantities of the box
-        # -- location
         box_z = terrain_center[2] - total_height / 2 - (k + 1) * step_height / 2.0
         box_offset = (k + 0.5) * cfg.step_width
-        # -- dimensions
         box_height = total_height - (k + 1) * step_height
         # generate the boxes
         # top/bottom
@@ -253,9 +246,9 @@ def random_grid_terrain(
     """Generate a terrain with cells of random heights and fixed width.
 
     The terrain is generated in the x-y plane and has a height of 1.0. It is then divided into a grid of the
-    specified size :obj:`cfg.grid_width`. Each grid cell is then randomly shifted in the z-direction by a value uniformly
-    sampled between :obj:`cfg.grid_height_range`. At the center of the terrain, a platform of the specified width
-    :obj:`cfg.platform_width` is generated.
+    specified size :obj:`cfg.grid_width`. Each grid cell is then randomly shifted in the z-direction by a value
+    uniformly sampled between :obj:`cfg.grid_height_range`. At the center of the terrain, a platform of the specified
+    width :obj:`cfg.platform_width` is generated.
 
     If :obj:`cfg.holes` is True, the terrain will have randomized grid cells only along the plane extending
     from the platform (like a plus sign). The remaining area remains empty and no border will be added.
@@ -397,7 +390,7 @@ def rails_terrain(
         A tuple containing the tri-mesh of the terrain and the origin of the terrain (in m).
     """
     # resolve the terrain configuration
-    rail_height = cfg.rail_height_range[1] - difficulty * (cfg.rail_height_range[1] - cfg.rail_height_range[0])
+    rail_height = cfg.rail_height_range[0] + difficulty * (cfg.rail_height_range[1] - cfg.rail_height_range[0])
 
     # initialize list of meshes
     meshes_list = list()
@@ -437,7 +430,8 @@ def pit_terrain(
 
     The terrain contains a platform at the center and a staircase leading out of the pit.
     The staircase is a series of steps that are aligned along the x- and y- axis. The steps are
-    created by extruding a ring along the x- and y- axis. If :obj:`is_double_pit` is True, the pit
+    created by extruding a ring along the x- and y- axis. If
+    :attr:`~isaaclab.terrains.trimesh.mesh_terrains_cfg.MeshPitTerrainCfg.double_pit` is True, the pit
     contains two levels.
 
     .. image:: ../../_static/terrains/trimesh/pit_terrain.jpg
@@ -689,19 +683,13 @@ def star_terrain(
     transform[:3, -1] = np.asarray(platform_center)
     yaw = 0.0
     for _ in range(cfg.num_bars):
-        # compute the length of the bar based on the yaw
-        # length changes since the bar is connected to a square border
-        bar_length = cfg.size[0]
-        if yaw < 0.25 * np.pi:
-            bar_length /= np.math.cos(yaw)
-        elif yaw < 0.75 * np.pi:
-            bar_length /= np.math.sin(yaw)
-        else:
-            bar_length /= np.math.cos(np.pi - yaw)
+        # compute the half length of the bar so that its rotated corners stay inside the sub-terrain
+        direction = np.maximum(np.abs([math.cos(yaw), math.sin(yaw)]), 1e-9)
+        half_length = np.min((0.5 * np.asarray(cfg.size) - 0.5 * bar_width * direction.max()) / direction)
         # compute the transform of the bar
         transform[0:3, 0:3] = tf.Rotation.from_euler("z", yaw).as_matrix()
         # add the bar to the mesh
-        dim = [bar_length - bar_width, bar_width, bar_height]
+        dim = [2.0 * half_length, bar_width, bar_height]
         bar = trimesh.creation.box(dim, transform)
         meshes_list.append(bar)
         # increment the yaw
@@ -716,6 +704,36 @@ def star_terrain(
     origin = np.asarray([0.5 * cfg.size[0], 0.5 * cfg.size[1], 0.0])
 
     return meshes_list, origin
+
+
+def mesh_file_terrain(
+    difficulty: float, cfg: mesh_terrains_cfg.MeshFileTerrainCfg
+) -> tuple[list[trimesh.Trimesh], np.ndarray]:
+    """Generate a terrain from a mesh file.
+
+    The mesh is translated so that its bounding box is centered on the terrain in the XY plane. Its
+    height is preserved. The origin is placed on the highest surface point at the terrain center, or at
+    the top of the mesh if nothing lies below the center.
+
+    Note:
+        The :obj:`difficulty` parameter is ignored for this terrain.
+
+    Args:
+        difficulty: The difficulty of the terrain. This is a value between 0 and 1.
+        cfg: The configuration for the terrain.
+
+    Returns:
+        A tuple containing the tri-mesh of the terrain and the origin of the terrain (in m).
+    """
+    mesh = trimesh.load(cfg.mesh_path, force="mesh")
+    center = np.array([0.5 * cfg.size[0], 0.5 * cfg.size[1]])
+    mesh.apply_translation([*(center - mesh.bounds[:, :2].mean(axis=0)), 0.0])
+    # cast a ray down from above the mesh to find the surface height at the center
+    ray_origin = [[center[0], center[1], mesh.bounds[1, 2] + 1.0]]
+    hits, _, _ = mesh.ray.intersects_location(ray_origin, [[0.0, 0.0, -1.0]])
+    height = hits[:, 2].max() if len(hits) > 0 else mesh.bounds[1, 2]
+
+    return [mesh], np.array([center[0], center[1], height])
 
 
 def repeated_objects_terrain(
@@ -758,13 +776,16 @@ def repeated_objects_terrain(
         MeshRepeatedPyramidsTerrainCfg,
     )
 
-    # if object type is a string, get the function: make_{object_type}
-    if isinstance(cfg.object_type, str):
+    # callables are checked first since resolvable strings such as "{DIR}.utils:make_box" are callable str
+    # subclasses; any other string names a function in this module: make_{object_type}
+    if callable(cfg.object_type):
+        object_func = cfg.object_type
+    elif isinstance(cfg.object_type, str):
         object_func = globals().get(f"make_{cfg.object_type}")
     else:
-        object_func = cfg.object_type
+        object_func = None
     if not callable(object_func):
-        raise ValueError(f"The attribute 'object_type' must be a string or a callable. Received: {object_func}")
+        raise ValueError(f"The attribute 'object_type' must be a string or a callable. Received: {cfg.object_type}")
 
     # Resolve the terrain configuration
     # -- pass parameters to make calling simpler
@@ -773,6 +794,7 @@ def repeated_objects_terrain(
     # -- common parameters
     num_objects = cp_0.num_objects + int(difficulty * (cp_1.num_objects - cp_0.num_objects))
     height = cp_0.height + difficulty * (cp_1.height - cp_0.height)
+    platform_height = cfg.platform_height if cfg.platform_height >= 0.0 else height
     # -- object specific parameters
     # note: SIM114 requires duplicated logical blocks under a single body.
     if isinstance(cfg, MeshRepeatedBoxesTerrainCfg):
@@ -808,11 +830,13 @@ def repeated_objects_terrain(
     # initialize list of meshes
     meshes_list = list()
     # compute quantities
-    origin = np.asarray((0.5 * cfg.size[0], 0.5 * cfg.size[1], 0.5 * height))
-    platform_corners = np.asarray([
-        [origin[0] - cfg.platform_width / 2, origin[1] - cfg.platform_width / 2],
-        [origin[0] + cfg.platform_width / 2, origin[1] + cfg.platform_width / 2],
-    ])
+    origin = np.asarray((0.5 * cfg.size[0], 0.5 * cfg.size[1], 0.5 * platform_height))
+    platform_corners = np.asarray(
+        [
+            [origin[0] - cfg.platform_width / 2, origin[1] - cfg.platform_width / 2],
+            [origin[0] + cfg.platform_width / 2, origin[1] + cfg.platform_width / 2],
+        ]
+    )
     platform_corners[0, :] *= 1 - platform_clearance
     platform_corners[1, :] *= 1 + platform_clearance
     # sample valid center for objects
@@ -840,7 +864,9 @@ def repeated_objects_terrain(
     # generate obstacles (but keep platform clean)
     for index in range(len(object_centers)):
         # randomize the height of the object
-        ob_height = height + np.random.uniform(-cfg.max_height_noise, cfg.max_height_noise)
+        abs_height_noise = np.random.uniform(cfg.abs_height_noise[0], cfg.abs_height_noise[1])
+        rel_height_noise = np.random.uniform(cfg.rel_height_noise[0], cfg.rel_height_noise[1])
+        ob_height = height * rel_height_noise + abs_height_noise
         if ob_height > 0.0:
             object_mesh = object_func(center=object_centers[index], height=ob_height, **object_kwargs)
             meshes_list.append(object_mesh)
@@ -849,8 +875,8 @@ def repeated_objects_terrain(
     ground_plane = make_plane(cfg.size, height=0.0, center_zero=False)
     meshes_list.append(ground_plane)
     # generate a platform in the middle
-    dim = (cfg.platform_width, cfg.platform_width, 0.5 * height)
-    pos = (0.5 * cfg.size[0], 0.5 * cfg.size[1], 0.25 * height)
+    dim = (cfg.platform_width, cfg.platform_width, 0.5 * platform_height)
+    pos = (0.5 * cfg.size[0], 0.5 * cfg.size[1], 0.25 * platform_height)
     platform = trimesh.creation.box(dim, trimesh.transformations.translation_matrix(pos))
     meshes_list.append(platform)
 

@@ -1,4 +1,4 @@
-# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
@@ -15,20 +15,27 @@ The following example shows how to wrap an environment for Stable-Baselines3:
 
 """
 
-# needed to import for allowing type-hinting: torch.Tensor | dict[str, torch.Tensor]
 from __future__ import annotations
+
+import contextlib
+import warnings
+from typing import TYPE_CHECKING, Any
 
 import gymnasium as gym
 import numpy as np
 import torch
-import torch.nn as nn  # noqa: F401
-import warnings
-from typing import Any
-
+from stable_baselines3.common.preprocessing import is_image_space, is_image_space_channels_first
 from stable_baselines3.common.utils import constant_fn
 from stable_baselines3.common.vec_env.base_vec_env import VecEnv, VecEnvObs, VecEnvStepReturn
+from torch import nn
 
-from isaaclab.envs import DirectRLEnv, ManagerBasedRLEnv
+from .utils.env_types import check_env_type
+
+if TYPE_CHECKING:
+    from isaaclab.envs import DirectRLEnv, ManagerBasedRLEnv
+
+    with contextlib.suppress(ImportError):
+        from isaaclab_experimental.deprecated.envs import DirectRLEnvWarp, ManagerBasedRLEnvWarp
 
 # remove SB3 warnings because PPO with bigger net actually benefits from GPU
 warnings.filterwarnings("ignore", message="You are trying to run PPO on the GPU")
@@ -52,18 +59,21 @@ def process_sb3_cfg(cfg: dict, num_envs: int) -> dict:
         https://github.com/DLR-RM/rl-baselines3-zoo/blob/0e5eb145faefa33e7d79c7f8c179788574b20da5/utils/exp_manager.py#L358
     """
 
-    def update_dict(hyperparams: dict[str, Any]) -> dict[str, Any]:
+    def update_dict(hyperparams: dict[str, Any], depth: int) -> dict[str, Any]:
         for key, value in hyperparams.items():
             if isinstance(value, dict):
-                update_dict(value)
-            else:
-                if key in ["policy_kwargs", "replay_buffer_class", "replay_buffer_kwargs"]:
-                    hyperparams[key] = eval(value)
-                elif key in ["learning_rate", "clip_range", "clip_range_vf"]:
+                update_dict(value, depth + 1)
+            if isinstance(value, str):
+                if value.startswith("nn."):
+                    hyperparams[key] = getattr(nn, value[3:])
+            if depth == 0:
+                if key in ["learning_rate", "clip_range", "clip_range_vf"]:
                     if isinstance(value, str):
                         _, initial_value = value.split("_")
                         initial_value = float(initial_value)
-                        hyperparams[key] = lambda progress_remaining: progress_remaining * initial_value
+                        hyperparams[key] = lambda progress_remaining, initial_value=initial_value: (
+                            progress_remaining * initial_value
+                        )
                     elif isinstance(value, (float, int)):
                         # negative value: ignore (ex: for clipping)
                         if value < 0:
@@ -80,7 +90,7 @@ def process_sb3_cfg(cfg: dict, num_envs: int) -> dict:
         return hyperparams
 
     # parse agent configuration and convert to classes
-    return update_dict(cfg)
+    return update_dict(cfg, depth=0)
 
 
 """
@@ -113,6 +123,9 @@ class Sb3VecEnvWrapper(VecEnv):
        to the one after reset. The "real" final observation is passed using the info dicts
        under the key ``terminal_observation``.
 
+    Stable-Baselines3 requires finite bounds for continuous action spaces. When the underlying environment
+    is unbounded, the wrapper exposes a finite action space without changing the environment's action processing.
+
     .. warning::
 
         By the nature of physics stepping in Isaac Sim, it is not possible to forward the
@@ -133,40 +146,38 @@ class Sb3VecEnvWrapper(VecEnv):
 
     """
 
-    def __init__(self, env: ManagerBasedRLEnv | DirectRLEnv, fast_variant: bool = True):
+    def __init__(
+        self,
+        env: ManagerBasedRLEnv | DirectRLEnv,
+        fast_variant: bool = True,
+        action_bounds: tuple[float, float] = (-1.0, 1.0),
+    ):
         """Initialize the wrapper.
 
         Args:
             env: The environment to wrap around.
             fast_variant: Use fast variant for processing info
                 (Only episodic reward, lengths and truncation info are included)
+            action_bounds: Finite bounds exposed to Stable-Baselines3 when the underlying
+                continuous action space is unbounded. Defaults to ``(-1.0, 1.0)``.
+
         Raises:
             ValueError: When the environment is not an instance of :class:`ManagerBasedRLEnv` or :class:`DirectRLEnv`.
+            ValueError: When ``action_bounds`` are invalid.
         """
-        # check that input is valid
-        if not isinstance(env.unwrapped, ManagerBasedRLEnv) and not isinstance(env.unwrapped, DirectRLEnv):
-            raise ValueError(
-                "The environment must be inherited from ManagerBasedRLEnv or DirectRLEnv. Environment type:"
-                f" {type(env)}"
-            )
-        # initialize the wrapper
+        check_env_type(env)
         self.env = env
         self.fast_variant = fast_variant
+        low, high = action_bounds
+        if not np.isfinite(low) or not np.isfinite(high) or low >= high:
+            raise ValueError(f"Invalid action bounds: {action_bounds}. Expected finite numeric bounds with low < high.")
+        self._action_bounds = action_bounds
         # collect common information
         self.num_envs = self.unwrapped.num_envs
         self.sim_device = self.unwrapped.device
         self.render_mode = self.unwrapped.render_mode
-
-        # obtain gym spaces
-        # note: stable-baselines3 does not like when we have unbounded action space so
-        #   we set it to some high value here. Maybe this is not general but something to think about.
-        observation_space = self.unwrapped.single_observation_space["policy"]
-        action_space = self.unwrapped.single_action_space
-        if isinstance(action_space, gym.spaces.Box) and not action_space.is_bounded("both"):
-            action_space = gym.spaces.Box(low=-100, high=100, shape=action_space.shape)
-
-        # initialize vec-env
-        VecEnv.__init__(self, self.num_envs, observation_space, action_space)
+        self.observation_processors = {}
+        self._process_spaces()
         # add buffer for logging episodic information
         self._ep_rew_buf = np.zeros(self.num_envs)
         self._ep_len_buf = np.zeros(self.num_envs)
@@ -189,7 +200,7 @@ class Sb3VecEnvWrapper(VecEnv):
         return cls.__name__
 
     @property
-    def unwrapped(self) -> ManagerBasedRLEnv | DirectRLEnv:
+    def unwrapped(self) -> ManagerBasedRLEnv | DirectRLEnv | DirectRLEnvWarp | ManagerBasedRLEnvWarp:
         """Returns the base environment of the wrapper.
 
         This will be the bare :class:`gymnasium.Env` environment, underneath all layers of wrappers.
@@ -236,8 +247,6 @@ class Sb3VecEnvWrapper(VecEnv):
     def step_wait(self) -> VecEnvStepReturn:  # noqa: D102
         # record step information
         obs_dict, rew, terminated, truncated, extras = self.env.step(self._async_actions)
-        # compute reset ids
-        dones = terminated | truncated
 
         # convert data types to numpy depending on backend
         # note: ManagerBasedRLEnv uses torch backend (by default).
@@ -245,7 +254,8 @@ class Sb3VecEnvWrapper(VecEnv):
         rewards = rew.detach().cpu().numpy()
         terminated = terminated.detach().cpu().numpy()
         truncated = truncated.detach().cpu().numpy()
-        dones = dones.detach().cpu().numpy()
+        dones = terminated | truncated
+        time_outs = truncated & ~terminated & (not self.unwrapped.cfg.is_finite_horizon)
 
         reset_ids = dones.nonzero()[0]
 
@@ -253,7 +263,8 @@ class Sb3VecEnvWrapper(VecEnv):
         self._ep_rew_buf += rewards
         self._ep_len_buf += 1
         # convert extra information to list of dicts
-        infos = self._process_extras(obs, terminated, truncated, extras, reset_ids)
+        final_obs = self._process_obs(extras["final_obs"]) if len(reset_ids) > 0 and "final_obs" in extras else None
+        infos = self._process_extras(obs, time_outs, extras, reset_ids, final_obs=final_obs)
 
         # reset info for terminated environments
         self._ep_rew_buf[reset_ids] = 0.0
@@ -303,14 +314,73 @@ class Sb3VecEnvWrapper(VecEnv):
     Helper functions.
     """
 
+    def _process_spaces(self):
+        # process observation space
+        observation_space = self.unwrapped.single_observation_space["policy"]
+        if isinstance(observation_space, gym.spaces.Dict):
+            for obs_key, obs_space in observation_space.spaces.items():
+                processors: list[callable[[torch.Tensor], Any]] = []
+                # assume normalized, if not, it won't pass is_image_space, which check [0-255].
+                # for scale like image space that has right shape but not scaled, we will scale it later
+                if is_image_space(obs_space, check_channels=True, normalized_image=True):
+                    actually_normalized = np.all(obs_space.low == -1.0) and np.all(obs_space.high == 1.0)
+                    if not actually_normalized:
+                        if np.any(obs_space.low != 0) or np.any(obs_space.high != 255):
+                            raise ValueError(
+                                "Your image observation is not normalized in environment, and will not be"
+                                "normalized by sb3 if its min is not 0 and max is not 255."
+                            )
+                        # sb3 will handle normalization and transpose, but sb3 expects uint8 images
+                        if obs_space.dtype != np.uint8:
+                            processors.append(lambda obs: obs.to(torch.uint8))
+                        observation_space.spaces[obs_key] = gym.spaces.Box(0, 255, obs_space.shape, np.uint8)
+                    else:
+                        # sb3 will NOT handle the normalization, while sb3 will transpose, its transpose applies to all
+                        # image terms and maybe non-ideal, more, if we can do it in torch on gpu, it will be faster then
+                        # sb3 transpose it in numpy with cpu.
+                        if not is_image_space_channels_first(obs_space):
+
+                            def tranp(img: torch.Tensor) -> torch.Tensor:
+                                return img.permute(2, 0, 1) if len(img.shape) == 3 else img.permute(0, 3, 1, 2)
+
+                            processors.append(tranp)
+                            h, w, c = obs_space.shape
+                            observation_space.spaces[obs_key] = gym.spaces.Box(-1.0, 1.0, (c, h, w), obs_space.dtype)
+
+                    def chained_processor(obs: torch.Tensor, procs=processors) -> Any:
+                        for proc in procs:
+                            obs = proc(obs)
+                        return obs
+
+                    # add processor to the dictionary
+                    if len(processors) > 0:
+                        self.observation_processors[obs_key] = chained_processor
+
+        # obtain gym spaces
+        action_space = self.unwrapped.single_action_space
+        if isinstance(action_space, gym.spaces.Box) and not action_space.is_bounded("both"):
+            action_space = gym.spaces.Box(
+                low=self._action_bounds[0],
+                high=self._action_bounds[1],
+                shape=action_space.shape,
+                dtype=action_space.dtype,
+            )
+
+        # initialize vec-env
+        VecEnv.__init__(self, self.num_envs, observation_space, action_space)
+
     def _process_obs(self, obs_dict: torch.Tensor | dict[str, torch.Tensor]) -> np.ndarray | dict[str, np.ndarray]:
         """Convert observations into NumPy data type."""
         # Sb3 doesn't support asymmetric observation spaces, so we only use "policy"
         obs = obs_dict["policy"]
         # note: ManagerBasedRLEnv uses torch backend (by default).
         if isinstance(obs, dict):
+            processed_obs = {}
             for key, value in obs.items():
-                obs[key] = value.detach().cpu().numpy()
+                if key in self.observation_processors:
+                    value = self.observation_processors[key](value)
+                processed_obs[key] = value.detach().cpu().numpy()
+            obs = processed_obs
         elif isinstance(obs, torch.Tensor):
             obs = obs.detach().cpu().numpy()
         else:
@@ -318,7 +388,12 @@ class Sb3VecEnvWrapper(VecEnv):
         return obs
 
     def _process_extras(
-        self, obs: np.ndarray, terminated: np.ndarray, truncated: np.ndarray, extras: dict, reset_ids: np.ndarray
+        self,
+        obs: np.ndarray,
+        time_outs: np.ndarray,
+        extras: dict,
+        reset_ids: np.ndarray,
+        final_obs: np.ndarray | dict[str, np.ndarray] | None = None,
     ) -> list[dict[str, Any]]:
         """Convert miscellaneous information into dictionary for each sub-environment."""
         # faster version: only process env that terminated and add bootstrapping info
@@ -333,19 +408,21 @@ class Sb3VecEnvWrapper(VecEnv):
                 }
 
                 # fill-in bootstrap information
-                infos[idx]["TimeLimit.truncated"] = truncated[idx] and not terminated[idx]
+                infos[idx]["TimeLimit.truncated"] = bool(time_outs[idx])
 
                 # add information about terminal observation separately
-                if isinstance(obs, dict):
-                    terminal_obs = {key: value[idx] for key, value in obs.items()}
+                terminal_obs_source = final_obs if final_obs is not None else obs
+                if isinstance(terminal_obs_source, dict):
+                    terminal_obs = {key: value[idx] for key, value in terminal_obs_source.items()}
                 else:
-                    terminal_obs = obs[idx]
+                    terminal_obs = terminal_obs_source[idx]
                 infos[idx]["terminal_observation"] = terminal_obs
 
             return infos
 
         # create empty list of dictionaries to fill
-        infos: list[dict[str, Any]] = [dict.fromkeys(extras.keys()) for _ in range(self.num_envs)]
+        extra_keys = [key for key in extras.keys() if key != "final_obs"]
+        infos: list[dict[str, Any]] = [dict.fromkeys(extra_keys) for _ in range(self.num_envs)]
         # fill-in information for each sub-environment
         # note: This loop becomes slow when number of environments is large.
         for idx in range(self.num_envs):
@@ -357,9 +434,11 @@ class Sb3VecEnvWrapper(VecEnv):
             else:
                 infos[idx]["episode"] = None
             # fill-in bootstrap information
-            infos[idx]["TimeLimit.truncated"] = truncated[idx] and not terminated[idx]
+            infos[idx]["TimeLimit.truncated"] = bool(time_outs[idx])
             # fill-in information from extras
             for key, value in extras.items():
+                if key == "final_obs":
+                    continue
                 # 1. remap extra episodes information safely
                 # 2. for others just store their values
                 if key == "log":
@@ -372,12 +451,13 @@ class Sb3VecEnvWrapper(VecEnv):
             # add information about terminal observation separately
             if idx in reset_ids:
                 # extract terminal observations
-                if isinstance(obs, dict):
-                    terminal_obs = dict.fromkeys(obs.keys())
-                    for key, value in obs.items():
+                terminal_obs_source = final_obs if final_obs is not None else obs
+                if isinstance(terminal_obs_source, dict):
+                    terminal_obs = dict.fromkeys(terminal_obs_source.keys())
+                    for key, value in terminal_obs_source.items():
                         terminal_obs[key] = value[idx]
                 else:
-                    terminal_obs = obs[idx]
+                    terminal_obs = terminal_obs_source[idx]
                 # add info to dict
                 infos[idx]["terminal_observation"] = terminal_obs
             else:

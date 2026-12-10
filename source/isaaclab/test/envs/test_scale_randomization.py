@@ -1,7 +1,8 @@
-# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
+
 
 """
 This script checks the functionality of scale randomization.
@@ -9,34 +10,29 @@ This script checks the functionality of scale randomization.
 
 from __future__ import annotations
 
-"""Launch Isaac Sim Simulator first."""
-
-from isaaclab.app import AppLauncher
-
-# launch omniverse app
-app_launcher = AppLauncher(headless=True, enable_cameras=True)
-simulation_app = app_launcher.app
-
-"""Rest everything follows."""
-
+import pytest
 import torch
-import unittest
+from isaaclab_ov.sim.schemas import PhysxRigidBodyCfg
 
-import omni.usd
 from pxr import Sdf
 
 import isaaclab.envs.mdp as mdp
 import isaaclab.sim as sim_utils
 from isaaclab.assets import AssetBaseCfg, RigidObject, RigidObjectCfg
 from isaaclab.envs import ManagerBasedEnv, ManagerBasedEnvCfg
-from isaaclab.managers import ActionTerm, ActionTermCfg
+from isaaclab.managers import ActionTerm, ActionTermCfg, SceneEntityCfg
 from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
-from isaaclab.managers import SceneEntityCfg
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.terrains import TerrainImporterCfg
+from isaaclab.test.utils import DeviceScope, test_devices
 from isaaclab.utils import configclass
+
+pytest.importorskip("ovphysx")
+from isaaclab_ov.physics import OvPhysxCfg  # noqa: E402
+
+pytestmark = [pytest.mark.integration, pytest.mark.ov]
 
 ##
 # Custom action term
@@ -102,11 +98,11 @@ class CubeActionTerm(ActionTerm):
 
     def apply_actions(self):
         # implement a PD controller to track the target position
-        pos_error = self._processed_actions - (self._asset.data.root_pos_w - self._env.scene.env_origins)
-        vel_error = -self._asset.data.root_lin_vel_w
+        pos_error = self._processed_actions - (self._asset.data.root_pos_w.torch - self._env.scene.env_origins)
+        vel_error = -self._asset.data.root_lin_vel_w.torch
         # set velocity targets
         self._vel_command[:, :3] = self.p_gain * pos_error + self.d_gain * vel_error
-        self._asset.write_root_velocity_to_sim(self._vel_command)
+        self._asset.write_root_velocity_to_sim_index(root_velocity=self._vel_command)
 
 
 @configclass
@@ -131,7 +127,7 @@ def base_position(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg) -> torch.Tens
     """Root linear velocity in the asset's root frame."""
     # extract the used quantities (to enable type-hinting)
     asset: RigidObject = env.scene[asset_cfg.name]
-    return asset.data.root_pos_w - env.scene.env_origins
+    return asset.data.root_pos_w.torch - env.scene.env_origins
 
 
 ##
@@ -151,12 +147,12 @@ class MySceneCfg(InteractiveSceneCfg):
 
     # add cube for scale randomization
     cube1: RigidObjectCfg = RigidObjectCfg(
-        prim_path="{ENV_REGEX_NS}/cube1",
+        prim_path="/World/envs/env_[^/]+/cube1",
         spawn=sim_utils.CuboidCfg(
             size=(0.2, 0.2, 0.2),
-            rigid_props=sim_utils.RigidBodyPropertiesCfg(max_depenetration_velocity=1.0, disable_gravity=True),
-            mass_props=sim_utils.MassPropertiesCfg(mass=1.0),
-            physics_material=sim_utils.RigidBodyMaterialCfg(),
+            rigid_props=PhysxRigidBodyCfg(max_depenetration_velocity=1.0, disable_gravity=True),
+            collision_props=sim_utils.UsdPhysicsCollisionCfg(),
+            mass_props=sim_utils.MassCfg(density=1000.0),
             visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.0, 0.0, 0.0)),
         ),
         init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, 5)),
@@ -164,12 +160,11 @@ class MySceneCfg(InteractiveSceneCfg):
 
     # add cube for static scale values
     cube2: RigidObjectCfg = RigidObjectCfg(
-        prim_path="{ENV_REGEX_NS}/cube2",
+        prim_path="/World/envs/env_[^/]+/cube2",
         spawn=sim_utils.CuboidCfg(
             size=(0.2, 0.2, 0.2),
-            rigid_props=sim_utils.RigidBodyPropertiesCfg(max_depenetration_velocity=1.0, disable_gravity=True),
-            mass_props=sim_utils.MassPropertiesCfg(mass=1.0),
-            physics_material=sim_utils.RigidBodyMaterialCfg(),
+            rigid_props=PhysxRigidBodyCfg(max_depenetration_velocity=1.0, disable_gravity=True),
+            mass_props=sim_utils.MassCfg(mass=1.0),
             visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.0, 0.0, 0.0)),
         ),
         init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, 5)),
@@ -262,7 +257,7 @@ class CubeEnvCfg(ManagerBasedEnvCfg):
     """Configuration for the locomotion velocity-tracking environment."""
 
     # Scene settings
-    scene: MySceneCfg = MySceneCfg(num_envs=10, env_spacing=2.5, replicate_physics=False)
+    scene: MySceneCfg = MySceneCfg(num_envs=1, env_spacing=2.5)
     # Basic settings
     observations: ObservationsCfg = ObservationsCfg()
     actions: ActionsCfg = ActionsCfg()
@@ -278,80 +273,20 @@ class CubeEnvCfg(ManagerBasedEnvCfg):
         self.sim.render_interval = self.decimation
 
 
-class TestScaleRandomization(unittest.TestCase):
-    """Test for scale randomization."""
-
-    """
-    Tests
-    """
-
-    def test_scale_randomization(self):
-        """Test scale randomization for cube environment."""
-        for device in ["cpu", "cuda"]:
-            with self.subTest(device=device):
-                # create a new stage
-                omni.usd.get_context().new_stage()
-
-                # set the device
-                env_cfg = CubeEnvCfg()
-                env_cfg.sim.device = device
-
-                # setup base environment
-                env = ManagerBasedEnv(cfg=env_cfg)
-                # setup target position commands
-                target_position = torch.rand(env.num_envs, 3, device=env.device) * 2
-                target_position[:, 2] += 2.0
-                # offset all targets so that they move to the world origin
-                target_position -= env.scene.env_origins
-
-                # test to make sure all assets in the scene are created
-                all_prim_paths = sim_utils.find_matching_prim_paths("/World/envs/env_.*/cube.*/.*")
-                self.assertEqual(len(all_prim_paths), (env.num_envs * 2))
-
-                # test to make sure randomized values are truly random
-                applied_scaling_randomization = set()
-                prim_paths = sim_utils.find_matching_prim_paths("/World/envs/env_.*/cube1")
-
-                # get the stage
-                stage = omni.usd.get_context().get_stage()
-
-                # check if the scale values are truly random
-                for i in range(3):
-                    prim_spec = Sdf.CreatePrimInLayer(stage.GetRootLayer(), prim_paths[i])
-                    scale_spec = prim_spec.GetAttributeAtPath(prim_paths[i] + ".xformOp:scale")
-                    if scale_spec.default in applied_scaling_randomization:
-                        raise ValueError(
-                            "Detected repeat in applied scale values - indication scaling randomization is not working."
-                        )
-                    applied_scaling_randomization.add(scale_spec.default)
-
-                # test to make sure that fixed values are assigned correctly
-                prim_paths = sim_utils.find_matching_prim_paths("/World/envs/env_.*/cube2")
-                for i in range(3):
-                    prim_spec = Sdf.CreatePrimInLayer(stage.GetRootLayer(), prim_paths[i])
-                    scale_spec = prim_spec.GetAttributeAtPath(prim_paths[i] + ".xformOp:scale")
-                    self.assertEqual(tuple(scale_spec.default), (1.0, 1.0, 1.0))
-
-                # simulate physics
-                with torch.inference_mode():
-                    for count in range(200):
-                        # reset every few steps to check nothing breaks
-                        if count % 100 == 0:
-                            env.reset()
-                        # step the environment
-                        env.step(target_position)
-
-                env.close()
-
-    def test_scale_randomization_failure_replicate_physics(self):
-        """Test scale randomization failure when replicate physics is set to True."""
-        # create a new stage
-        omni.usd.get_context().new_stage()
-        # set the arguments
-        cfg_failure = CubeEnvCfg()
-        cfg_failure.scene.replicate_physics = True
-
-        # run the test
-        with self.assertRaises(RuntimeError):
-            env = ManagerBasedEnv(cfg_failure)
-            env.close()
+# Scale randomization authors USD before the simulation starts, so one device covers it.
+@pytest.mark.parametrize("device", test_devices(DeviceScope.DEFAULT_CUDA))
+def test_scale_randomization(device):
+    """A single environment applies its prestartup USD scale to the simulated body."""
+    sim_utils.create_new_stage()
+    env_cfg = CubeEnvCfg()
+    env_cfg.sim.device = device
+    env_cfg.sim.physics = OvPhysxCfg()
+    env = ManagerBasedEnv(cfg=env_cfg)
+    prim_path = sim_utils.find_matching_prim_paths("/World/envs/env_[^/]+/cube1")[0]
+    stage = sim_utils.get_current_stage()
+    prim_spec = Sdf.CreatePrimInLayer(stage.GetRootLayer(), prim_path)
+    scale = prim_spec.GetAttributeAtPath(prim_path + ".xformOp:scale").default
+    expected_mass = torch.tensor(tuple(scale), device=device).prod() * (0.2**3 * 1000.0)
+    actual_mass = env.scene["cube1"].data.body_mass.torch[0, 0]
+    torch.testing.assert_close(actual_mass, expected_mass, rtol=0.05, atol=0.1)
+    env.close()

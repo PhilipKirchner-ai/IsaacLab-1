@@ -1,4 +1,4 @@
-# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
@@ -7,10 +7,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import isaacsim.core.utils.prims as prim_utils
 from pxr import Usd, UsdLux
 
-from isaaclab.sim.utils import clone, safe_set_attribute_on_usd_prim
+from isaaclab.utils import to_dict
+
+from ...utils import clone, create_prim, safe_set_attribute_on_usd_prim
 
 if TYPE_CHECKING:
     from . import lights_cfg
@@ -22,6 +23,7 @@ def spawn_light(
     cfg: lights_cfg.LightCfg,
     translation: tuple[float, float, float] | None = None,
     orientation: tuple[float, float, float, float] | None = None,
+    **kwargs,
 ) -> Usd.Prim:
     """Create a light prim at the specified prim path with the specified configuration.
 
@@ -37,30 +39,20 @@ def spawn_light(
             then the asset is spawned at all the matching prim paths.
         cfg: The configuration for the light source.
         translation: The translation of the prim. Defaults to None, in which case this is set to the origin.
-        orientation: The orientation of the prim as (w, x, y, z). Defaults to None, in which case this
+        orientation: The orientation of the prim as (x, y, z, w). Defaults to None, in which case this
             is set to identity.
 
     Raises:
         ValueError:  When a prim already exists at the specified prim path.
     """
-    # check if prim already exists
-    if prim_utils.is_prim_path_valid(prim_path):
-        raise ValueError(f"A prim already exists at path: '{prim_path}'.")
-    # create the prim
-    prim = prim_utils.create_prim(prim_path, prim_type=cfg.prim_type, translation=translation, orientation=orientation)
+    prim = create_prim(prim_path, prim_type=cfg.prim_type, translation=translation, orientation=orientation)
 
-    # convert to dict
-    cfg = cfg.to_dict()
-    # delete spawner func specific parameters
-    del cfg["prim_type"]
-    # delete custom attributes in the config that are not USD parameters
-    non_usd_cfg_param_names = ["func", "copy_from_source", "visible", "semantic_tags"]
-    for param_name in non_usd_cfg_param_names:
+    # every remaining config field maps onto a USD light attribute
+    cfg = to_dict(cfg)
+    for param_name in ("prim_type", "func", "copy_from_source", "visible", "semantic_tags", "spawn_path"):
         del cfg[param_name]
-    # set into USD API
     for attr_name, value in cfg.items():
-        # special operation for texture properties
-        # note: this is only used for dome light
+        # texture attributes only exist on dome lights
         if "texture" in attr_name:
             light_prim = UsdLux.DomeLight(prim)
             if attr_name == "texture_file":
@@ -70,11 +62,6 @@ def spawn_light(
             else:
                 raise ValueError(f"Unsupported texture attribute: '{attr_name}'.")
         else:
-            if attr_name == "visible_in_primary_ray":
-                prim_prop_name = attr_name
-            else:
-                prim_prop_name = f"inputs:{attr_name}"
-            # set the attribute
+            prim_prop_name = attr_name if attr_name == "visible_in_primary_ray" else f"inputs:{attr_name}"
             safe_set_attribute_on_usd_prim(prim, prim_prop_name, value, camel_case=True)
-    # return the prim
     return prim

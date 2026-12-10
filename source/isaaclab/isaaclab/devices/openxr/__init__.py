@@ -1,9 +1,15 @@
-# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Keyboard device for SE(2) and SE(3) control."""
+"""XR anchor configuration forwarded from :mod:`isaaclab_teleop` (legacy).
 
-from .openxr_device import OpenXRDevice
-from .xr_cfg import XrCfg
+.. deprecated::
+    Import :class:`~isaaclab_teleop.XrCfg`, ``XrAnchorRotationMode`` and
+    :func:`~isaaclab_teleop.remove_camera_configs` from :mod:`isaaclab_teleop`.
+"""
+
+from ...utils.module import lazy_export
+
+lazy_export()

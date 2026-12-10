@@ -9,23 +9,7 @@
 
     DeviceBase
     RetargeterBase
-    Se2Gamepad
-    Se3Gamepad
-    Se2Keyboard
-    Se3Keyboard
-    Se2SpaceMouse
-    Se3SpaceMouse
-    OpenXRDevice
-    isaaclab.devices.openxr.retargeters.GripperRetargeter
-    isaaclab.devices.openxr.retargeters.Se3AbsRetargeter
-    isaaclab.devices.openxr.retargeters.Se3RelRetargeter
-    isaaclab.devices.openxr.retargeters.GR1T2Retargeter
-
-  .. rubric:: Modules
-
-  .. autosummary::
-
-    isaaclab.devices.openxr.retargeters
+    HaplyDevice
 
 Device Base
 -----------
@@ -39,72 +23,62 @@ Retargeter Base
 .. autoclass:: RetargeterBase
     :members:
 
-Game Pad
---------
+Haply
+-----
 
-.. autoclass:: Se2Gamepad
+.. autoclass:: HaplyDevice
     :members:
     :inherited-members:
     :show-inheritance:
+    :noindex:
 
-.. autoclass:: Se3Gamepad
-    :members:
-    :inherited-members:
-    :show-inheritance:
+Additional Public Classes
+-------------------------
 
-Keyboard
---------
+The following classes are part of the public :mod:`isaaclab.devices` API.
 
-.. autoclass:: Se2Keyboard
-    :members:
-    :inherited-members:
-    :show-inheritance:
+.. currentmodule:: isaaclab.devices
 
-.. autoclass:: Se3Keyboard
-    :members:
-    :inherited-members:
-    :show-inheritance:
+.. autosummary::
+   :nosignatures:
 
-Space Mouse
------------
+   DeviceCfg
+   DevicesCfg
+   HaplyDeviceCfg
+   RetargeterCfg
+   Se2GamepadCfg
+   Se2KeyboardCfg
+   Se2SpaceMouseCfg
+   Se3GamepadCfg
+   Se3KeyboardCfg
+   Se3SpaceMouseCfg
 
-.. autoclass:: Se2SpaceMouse
-    :members:
-    :inherited-members:
-    :show-inheritance:
+.. autoclass:: DeviceCfg
+   :show-inheritance:
 
-.. autoclass:: Se3SpaceMouse
-    :members:
-    :inherited-members:
-    :show-inheritance:
+.. autoclass:: DevicesCfg
+   :show-inheritance:
 
-OpenXR
-------
+.. autoclass:: HaplyDeviceCfg
+   :show-inheritance:
 
-.. autoclass:: OpenXRDevice
-    :members:
-    :inherited-members:
-    :show-inheritance:
+.. autoclass:: RetargeterCfg
+   :show-inheritance:
 
-Retargeters
------------
+.. autoclass:: Se2GamepadCfg
+   :show-inheritance:
 
-.. autoclass:: isaaclab.devices.openxr.retargeters.GripperRetargeter
-    :members:
-    :inherited-members:
-    :show-inheritance:
+.. autoclass:: Se2KeyboardCfg
+   :show-inheritance:
 
-.. autoclass:: isaaclab.devices.openxr.retargeters.Se3AbsRetargeter
-    :members:
-    :inherited-members:
-    :show-inheritance:
+.. autoclass:: Se2SpaceMouseCfg
+   :show-inheritance:
 
-.. autoclass:: isaaclab.devices.openxr.retargeters.Se3RelRetargeter
-    :members:
-    :inherited-members:
-    :show-inheritance:
+.. autoclass:: Se3GamepadCfg
+   :show-inheritance:
 
-.. autoclass:: isaaclab.devices.openxr.retargeters.GR1T2Retargeter
-    :members:
-    :inherited-members:
-    :show-inheritance:
+.. autoclass:: Se3KeyboardCfg
+   :show-inheritance:
+
+.. autoclass:: Se3SpaceMouseCfg
+   :show-inheritance:

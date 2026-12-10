@@ -19,119 +19,259 @@ Guidelines for modifications:
 
 ---
 
+* Antoine Richard
 * Antonio Serrano-Muñoz
+* Ben Johnston
+* Brian McCann
+* Clemens Schwarke
 * David Hoeller
 * Farbod Farshidian
+* Gavriel State
+* Greg Attra
 * Hunter Hansen
 * James Smith
 * James Tigue
 * Kelly (Yunrong) Guo
 * Matthew Trepte
+* Maximilian Krause
 * Mayank Mittal
+* Mehdi Ataei
+* Mike Yan Michelis
+* Mikhail Yurasov
+* Mustafa Haiderbhai
 * Nikita Rudin
+* Octi (Zhengyu) Zhang
+* Ossama Ahmed
 * Pascal Roth
 * Sheikh Dawood
-* Ossama Ahmed
 
 ## Contributors
 
+* Achintya Paningapalli
+* Advait Jayant
+* Agon Serifi
+* Ahmet Gundogdu
 * Alessandro Assirelli
+* Alex Omar
+* Alexander Millane
+* Alexander Temirov
 * Alice Zhou
+* alltheseas
 * Amr Mousa
+* Andrei Aristarkhov
 * Andrej Orsula
+* Angus Forbes
+* Anke Zhao
+* Anthony Clark
 * Anton Bjørndahl Mortensen
 * Antonin Raffin
 * Arjun Bhardwaj
+* Asier Arranz
 * Ashwin Varghese Kuruttukulam
+* Asier Arranz
 * Bikram Pandit
 * Bingjie Tang
+* Bocheng Zou
 * Brayden Zhang
 * Brian Bingham
-* Cameron Upright
+* Brian Dilinila
+* Brian McCann
+* Caelan Garrett
 * Calvin Yu
+* Cameron Upright
+* Cathy Y. Li
 * Cheng-Rong Lai
+* Chenyu Cao
 * Chenyu Yang
-* Clemens Schwarke
 * Connor Smith
 * CY (Chien-Ying) Chen
+* cyanseek
+* David Cao-Mueller
+* David Leon
 * David Yang
+* Daniel Florea
+* Daniela Hasenbring
+* Danyi Chen
 * Dhananjay Shendre
+* Dhyan Thakkar
+* Diego Ferigo
+* Donguk Kim
+* Dongxuan Fan
 * Dorsa Rohani
+* Ege Sekkin
+* Elle Miller
+* Emily Sturman
+* Emmanuel Ferdman
+* Fabian Jenelten
+* Fanxing Li
+* Fatima Anes
 * Felipe Mohr
 * Felix Yu
+* Frank Lai
 * Gary Lvov
 * Giulio Romualdi
+* Grzegorz Malczyk
 * Haoran Zhou
+* Harsh Patel
+* Henry Hu
 * HoJin Jeon
+* Hong Wang
 * Hongwei Xiong
 * Hongyu Li
+* Hougant Chen
+* HuiDong Chen
+* Huihua Zhao
 * Iretiayo Akinola
+* Ivan Wang
 * Jack Zeng
 * Jan Kerner
 * Jean Tampon
+* Jeonghwan Kim
+* Jessica Martinez
+* JF Lafleche
+* Ji Yuan Feng
 * Jia Lin Yuan
 * Jiakai Zhang
+* Jichuan Hu
+* jih0
 * Jinghuan Shang
 * Jingzhou Liu
 * Jinqi Wei
+* Jinyeob Kim
+* Jiwen Cai
 * Johnson Sun
+* Juana Du
+* Kai Pei
+* Kaimeng Jiang
 * Kaixi Bao
-* Kris Wilson
+* Katy Gu
 * Kourosh Darvish
 * Kousheek Chakraborty
+* Kris Wilson
+* Krishna Lakhi
+* Kunal Dabbe
+* Lin He
 * Lionel Gulich
-* Louis Le Lay
+* Lior Ben Horin
 * Lorenz Wellhausen
+* Lotus Li
+* Louis Le Lay
+* Luca Schwarzenbach
+* Lukas Fröhlich
 * Manuel Schweiger
+* Marco Alesiani
+* Mark Finean
 * Masoud Moghani
+* Mateo Guaman Castro
+* Matthew Taylor
+* Maurice Rahme
 * Michael Gussert
+* Michael Lin
 * Michael Noseworthy
+* Michael Wedd
+* Michal Hapala
 * Miguel Alonso Jr
+* Mihir Kulkarni
+* Mingxue Gu
+* Mingyu Lee
 * Muhong Guo
+* Narendra Dahile
+* Neel Anand Jawale
 * Nicola Loi
+* Nicholas Blauch
+* Nicolas Moenne-Loccoz
 * Norbert Cygiert
 * Nuoyan Chen (Alvin)
 * Nuralem Abizov
 * Ori Gadot
 * Oyindamola Omotuyi
 * Özhan Özen
+* Patrick Yin
+* Patrick-SCH03
+* Paul Reeves
 * Peter Du
+* Peter Verswyvelen
+* Philipp Reist
+* Piotr Barejko
+* Pranav Shirgur
 * Pulkit Goyal
+* Qian Lin
 * Qian Wan
+* Qingyang Jiang
 * Qinxi Yu
+* Rafael Cathomen
 * Rafael Wiltz
+* Rebecca (Rui) Zhang
 * Renaud Poncelet
 * René Zurbrügg
+* Richard Lei
+* Richard Schmitt
+* RinZ27
 * Ritvik Singh
 * Rosario Scalise
+* Ruben D'Sa
+* Ruben Grandia
+* Ryan Gresia
 * Ryley McCarroll
+* Sahara Yuta
+* saime428
+* Sanghyun Yun
+* Sergey Grizan
 * Shafeef Omar
+* Shane Reetz
+* Shaofeng Qin
 * Shaoshu Su
+* Shaurya Dewan
+* Shreya Boyane
 * Shundo Kishi
+* Sixiang Chen
+* Song Yi
 * Stefan Van de Mosselaer
 * Stephan Pleines
+* Sujal
+* Sylvester Kaczmarek
+* Tianqi Tang
+* Tiffany Chen
+* Trushant Adeshara
+* Tsz Ki GAO
 * Tyler Lum
 * Victor Khaustov
+* Vidur Vij
 * Virgilio Gómez Lambo
 * Vladimir Fokow
+* Wang Ke
 * Wei Yang
+* Weihua Zhang
+* Welf Rehberg
 * Xavier Nal
+* Xiaodi Yuan
+* Xinjie Yao
+* Xinpeng Liu
+* Xin Xu
+* Xu Li
 * Yang Jin
 * Yanzi Zhu
 * Yijie Guo
+* Yize Wang
+* Yohan Choi
+* Yuguo Shan
 * Yujian Zhang
 * Yun Liu
-* Zhengyu Zhang
+* Yusuf Guenena
+* YuTeh Shen
+* Zehao Wang
+* Zeng Qingcheng
+* Zihan Xu
+* Zijian Li
 * Ziqi Fan
 * Zoe McCarthy
-* David Leon
 
 ## Acknowledgements
 
 * Ajay Mandlekar
 * Animesh Garg
 * Buck Babich
-* Gavriel State
 * Hammad Mazhar
 * Marco Hutter
+* Yan Chang
 * Yashraj Narang

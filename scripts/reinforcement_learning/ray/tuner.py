@@ -1,10 +1,13 @@
-# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
 import argparse
 import importlib.util
+import logging
 import os
+import random
+import shlex
 import subprocess
 import sys
 from time import sleep, time
@@ -12,8 +15,13 @@ from time import sleep, time
 import ray
 import util
 from ray import air, tune
+from ray.tune import Callback
+from ray.tune.progress_reporter import ProgressReporter
 from ray.tune.search.optuna import OptunaSearch
 from ray.tune.search.repeater import Repeater
+from ray.tune.stopper import CombinedStopper
+
+logger = logging.getLogger(__name__)
 
 """
 This script breaks down an aggregate tuning job, as defined by a hyperparameter sweep configuration,
@@ -38,15 +46,20 @@ Usage:
 
 .. code-block:: bash
 
-    ./isaaclab.sh -p scripts/reinforcement_learning/ray/tuner.py -h
+    uv run python scripts/reinforcement_learning/ray/tuner.py -h
 
     # Examples
     # Local
-    ./isaaclab.sh -p scripts/reinforcement_learning/ray/tuner.py --run_mode local \
+    uv run python scripts/reinforcement_learning/ray/tuner.py --run_mode local \
     --cfg_file scripts/reinforcement_learning/ray/hyperparameter_tuning/vision_cartpole_cfg.py \
     --cfg_class CartpoleTheiaJobCfg
+    # Local with a custom progress reporter
+    uv run python scripts/reinforcement_learning/ray/tuner.py \
+    --cfg_file scripts/reinforcement_learning/ray/hyperparameter_tuning/vision_cartpole_cfg.py \
+    --cfg_class CartpoleTheiaJobCfg \
+    --progress_reporter CustomCartpoleProgressReporter
     # Remote (run grok cluster or create config file mentioned in :file:`submit_job.py`)
-    ./isaaclab.sh -p scripts/reinforcement_learning/ray/submit_job.py \
+    uv run python scripts/reinforcement_learning/ray/submit_job.py \
     --aggregate_jobs tuner.py \
     --cfg_file hyperparameter_tuning/vision_cartpole_cfg.py \
     --cfg_class CartpoleTheiaJobCfg --mlflow_uri <MLFLOW_URI_FROM_GROK_OR_MANUAL>
@@ -55,12 +68,12 @@ Usage:
 
 DOCKER_PREFIX = "/workspace/isaaclab/"
 BASE_DIR = os.path.expanduser("~")
-PYTHON_EXEC = "./isaaclab.sh -p"
-WORKFLOW = "scripts/reinforcement_learning/rl_games/train.py"
+PYTHON_EXEC = "uv run --no-sync isaaclab -p"
+WORKFLOW = "scripts/reinforcement_learning/train.py"
 NUM_WORKERS_PER_NODE = 1  # needed for local parallelism
 PROCESS_RESPONSE_TIMEOUT = 200.0  # seconds to wait before killing the process when it stops responding
 MAX_LINES_TO_SEARCH_EXPERIMENT_LOGS = 1000  # maximum number of lines to read from the training process logs
-MAX_LOG_EXTRACTION_ERRORS = 2  # maximum allowed LogExtractionErrors before we abort the whole training
+MAX_LOG_EXTRACTION_ERRORS = 10  # maximum allowed LogExtractionErrors before we abort the whole training
 
 
 class IsaacLabTuneTrainable(tune.Trainable):
@@ -80,7 +93,7 @@ class IsaacLabTuneTrainable(tune.Trainable):
         self.experiment = None
 
     def reset_config(self, new_config: dict):
-        """Allow environments to be re-used by fetching a new invocation command"""
+        """Allow environments to be reused by fetching a new invocation command"""
         self.setup(new_config)
         return True
 
@@ -141,7 +154,7 @@ class IsaacLabTuneTrainable(tune.Trainable):
                         break
                     if self.time_since_last_proc_response > PROCESS_RESPONSE_TIMEOUT:
                         self.time_since_last_proc_response = 0.0
-                        print("[WARNING]: Training workflow process is not responding, terminating...")
+                        logger.warning("Training workflow process is not responding, terminating...")
                         self.proc.terminate()
                         try:
                             self.proc.wait(timeout=20)
@@ -163,7 +176,7 @@ class IsaacLabTuneTrainable(tune.Trainable):
         and that each trainable is meant for one node, where it uses all available resources."""
         resources = util.get_gpu_node_resources(one_node_only=True)
         if NUM_WORKERS_PER_NODE != 1:
-            print("[WARNING]: Splitting node into more than one worker")
+            logger.warning("Splitting node into more than one worker")
         return tune.PlacementGroupFactory(
             [{"CPU": resources["CPU"] / NUM_WORKERS_PER_NODE, "GPU": resources["GPU"] / NUM_WORKERS_PER_NODE}],
             strategy="STRICT_PACK",
@@ -203,30 +216,57 @@ class LogExtractionErrorStopper(tune.Stopper):
             return False
 
 
-def invoke_tuning_run(cfg: dict, args: argparse.Namespace) -> None:
+class ProcessCleanupCallback(Callback):
+    """Callback to clean up processes when trials are stopped."""
+
+    def on_trial_error(self, iteration, trials, trial, error, **info):
+        """Called when a trial encounters an error."""
+        self._cleanup_trial(trial)
+
+    def on_trial_complete(self, iteration, trials, trial, **info):
+        """Called when a trial completes."""
+        self._cleanup_trial(trial)
+
+    def _cleanup_trial(self, trial):
+        """Clean up processes for a trial using SIGKILL."""
+        try:
+            subprocess.run(["pkill", "-9", "-f", f"rid {trial.config['runner_args']['-rid']}"], check=False)
+            sleep(5)
+        except Exception as e:
+            print(f"[ERROR]: Failed to cleanup trial {trial.trial_id}: {e}")
+
+
+def invoke_tuning_run(
+    cfg: dict,
+    args: argparse.Namespace,
+    progress_reporter: ProgressReporter | None = None,
+    stopper: tune.Stopper | None = None,
+) -> None:
     """Invoke an Isaac-Ray tuning run.
 
     Log either to a local directory or to MLFlow.
     Args:
         cfg: Configuration dictionary extracted from job setup
         args: Command-line arguments related to tuning.
+        progress_reporter: Custom progress reporter. Defaults to CLIReporter or JupyterNotebookReporter if not provided.
+        stopper: Custom stopper, optional.
     """
     # Allow for early exit
     os.environ["TUNE_DISABLE_STRICT_METRIC_CHECKING"] = "1"
 
-    print("[WARNING]: Not saving checkpoints, just running experiment...")
+    logger.warning("Not saving checkpoints, just running experiment...")
     print("[INFO]: Model parameters and metrics will be preserved.")
-    print("[WARNING]: For homogeneous cluster resources only...")
+    logger.warning("For homogeneous cluster resources only...")
+
+    # Initialize Ray
+    util.ray_init(
+        ray_address=args.ray_address,
+        log_to_driver=True,
+    )
+
     # Get available resources
     resources = util.get_gpu_node_resources()
     print(f"[INFO]: Available resources {resources}")
-
-    if not ray.is_initialized():
-        ray.init(
-            address=args.ray_address,
-            log_to_driver=True,
-            num_gpus=len(resources),
-        )
 
     print(f"[INFO]: Using config {cfg}")
 
@@ -237,16 +277,37 @@ def invoke_tuning_run(cfg: dict, args: argparse.Namespace) -> None:
     )
     repeat_search = Repeater(searcher, repeat=args.repeat_run_count)
 
+    # Configure the stoppers
+    stoppers: CombinedStopper = CombinedStopper(
+        *[
+            LogExtractionErrorStopper(max_errors=MAX_LOG_EXTRACTION_ERRORS),
+            *([stopper] if stopper is not None else []),
+        ]
+    )
+
+    if progress_reporter is not None:
+        os.environ["RAY_AIR_NEW_OUTPUT"] = "0"
+        if (
+            getattr(progress_reporter, "_metric", None) is not None
+            or getattr(progress_reporter, "_mode", None) is not None
+        ):
+            raise ValueError(
+                "Do not set <metric> or <mode> directly in the custom progress reporter class, "
+                "provide them as arguments to tuner.py instead."
+            )
+
     if args.run_mode == "local":  # Standard config, to file
         run_config = air.RunConfig(
             storage_path="/tmp/ray",
             name=f"IsaacRay-{args.cfg_class}-tune",
+            callbacks=[ProcessCleanupCallback()],
             verbose=1,
             checkpoint_config=air.CheckpointConfig(
                 checkpoint_frequency=0,  # Disable periodic checkpointing
                 checkpoint_at_end=False,  # Disable final checkpoint
             ),
-            stop=LogExtractionErrorStopper(max_errors=MAX_LOG_EXTRACTION_ERRORS),
+            stop=stoppers,
+            progress_reporter=progress_reporter,
         )
 
     elif args.run_mode == "remote":  # MLFlow, to MLFlow server
@@ -260,13 +321,15 @@ def invoke_tuning_run(cfg: dict, args: argparse.Namespace) -> None:
         run_config = ray.train.RunConfig(
             name="mlflow",
             storage_path="/tmp/ray",
-            callbacks=[mlflow_callback],
+            callbacks=[ProcessCleanupCallback(), mlflow_callback],
             checkpoint_config=ray.train.CheckpointConfig(checkpoint_frequency=0, checkpoint_at_end=False),
-            stop=LogExtractionErrorStopper(max_errors=MAX_LOG_EXTRACTION_ERRORS),
+            stop=stoppers,
+            progress_reporter=progress_reporter,
         )
     else:
         raise ValueError("Unrecognized run mode.")
-
+    # RID isn't optimized as it is sampled from, but useful for cleanup later
+    cfg["runner_args"]["-rid"] = tune.sample_from(lambda _: str(random.randint(int(1e9), int(1e10) - 1)))
     # Configure the tuning job
     tuner = tune.Tuner(
         IsaacLabTuneTrainable,
@@ -299,13 +362,13 @@ class JobCfg:
         """
         Runner args include command line arguments passed to the task.
         For example:
-        cfg["runner_args"]["headless_singleton"] = "--headless"
-        cfg["runner_args"]["enable_cameras_singleton"] = "--enable_cameras"
+        cfg["runner_args"]["video_singleton"] = "--video"
         """
         assert "runner_args" in cfg, "No runner arguments specified."
+        cfg["runner_args"].setdefault("--rl_library", "rsl_rl")
         """
         Task is the desired task to train on. For example:
-        cfg["runner_args"]["--task"] = tune.choice(["Isaac-Cartpole-RGB-TheiaTiny-v0"])
+        cfg["runner_args"]["--task"] = tune.choice(["Isaac-Cartpole-Camera"])
         """
         assert "--task" in cfg["runner_args"], "No task specified."
         """
@@ -337,15 +400,12 @@ if __name__ == "__main__":
         "--run_mode",
         choices=["local", "remote"],
         default="remote",
-        help=(
-            "Set to local to use ./isaaclab.sh -p python, set to "
-            "remote to use /workspace/isaaclab/isaaclab.sh -p python"
-        ),
+        help=("Run in the local uv environment or the prepared remote container environment"),
     )
     parser.add_argument(
         "--workflow",
         default=None,  # populated with RL Games
-        help="The absolute path of the workflow to use for the experiment. By default, RL Games is used.",
+        help="The absolute path of the workflow to use for the experiment. Defaults to the unified train.py.",
     )
     parser.add_argument(
         "--mlflow_uri",
@@ -399,6 +459,22 @@ if __name__ == "__main__":
         default=MAX_LOG_EXTRACTION_ERRORS,
         help="Max number number of LogExtractionError failures before we abort the whole tuning run.",
     )
+    parser.add_argument(
+        "--progress_reporter",
+        type=str,
+        default=None,
+        help=(
+            "Optional: name of a custom reporter class defined in the cfg_file. "
+            "Must subclass ray.tune.ProgressReporter "
+            "(e.g., CustomCartpoleProgressReporter)."
+        ),
+    )
+    parser.add_argument(
+        "--stopper",
+        type=str,
+        default=None,
+        help="A stop criteria in the cfg_file, must be a tune.Stopper instance.",
+    )
 
     args = parser.parse_args()
     PROCESS_RESPONSE_TIMEOUT = args.process_response_timeout
@@ -418,7 +494,7 @@ if __name__ == "__main__":
     print(f"[INFO]: Using {NUM_WORKERS_PER_NODE} workers per node.")
     if args.run_mode == "remote":
         BASE_DIR = DOCKER_PREFIX  # ensure logs are dumped to persistent location
-        PYTHON_EXEC = DOCKER_PREFIX + PYTHON_EXEC[2:]
+        PYTHON_EXEC = f"uv run --project {shlex.quote(DOCKER_PREFIX)} --no-sync isaaclab -p"
         if args.workflow is None:
             WORKFLOW = DOCKER_PREFIX + WORKFLOW
         else:
@@ -433,7 +509,7 @@ if __name__ == "__main__":
         else:
             raise ValueError("Please provide a result MLFLow URI server.")
     else:  # local
-        PYTHON_EXEC = os.getcwd() + "/" + PYTHON_EXEC[2:]
+        PYTHON_EXEC = f"uv run --project {shlex.quote(os.getcwd())} --no-sync isaaclab -p"
         if args.workflow is None:
             WORKFLOW = os.getcwd() + "/" + WORKFLOW
         else:
@@ -457,7 +533,25 @@ if __name__ == "__main__":
         print(f"[INFO]: Successfully instantiated class '{class_name}' from {file_path}")
         cfg = instance.cfg
         print(f"[INFO]: Grabbed the following hyperparameter sweep config: \n {cfg}")
-        invoke_tuning_run(cfg, args)
+        # Load optional stopper config
+        stopper = None
+        if args.stopper and hasattr(module, args.stopper):
+            stopper = getattr(module, args.stopper)
+            if isinstance(stopper, type) and issubclass(stopper, tune.Stopper):
+                stopper = stopper()
+            else:
+                raise TypeError(f"[ERROR]: Unsupported stop criteria type: {type(stopper)}")
+            print(f"[INFO]: Loaded custom stop criteria from '{args.stopper}'")
+        # Load optional progress reporter config
+        progress_reporter = None
+        if args.progress_reporter and hasattr(module, args.progress_reporter):
+            progress_reporter = getattr(module, args.progress_reporter)
+            if isinstance(progress_reporter, type) and issubclass(progress_reporter, tune.ProgressReporter):
+                progress_reporter = progress_reporter()
+            else:
+                raise TypeError(f"[ERROR]: {args.progress_reporter} is not a valid ProgressReporter.")
+            print(f"[INFO]: Loaded custom progress reporter from '{args.progress_reporter}'")
+        invoke_tuning_run(cfg, args, progress_reporter=progress_reporter, stopper=stopper)
 
     else:
         raise AttributeError(f"[ERROR]:Class '{class_name}' not found in {file_path}")

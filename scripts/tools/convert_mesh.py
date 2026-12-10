@@ -1,4 +1,4 @@
-# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
@@ -31,19 +31,29 @@ optional arguments:
   -h, --help                    Show this help message and exit
   --make-instanceable,          Make the asset instanceable for efficient cloning. (default: False)
   --collision-approximation     The method used for approximating collision mesh. Defaults to convexDecomposition.
-                                Set to \"none\" to not add a collision mesh to the converted mesh. (default: convexDecomposition)
+                                Set to \"none\" to not add a collision mesh to the converted mesh.
+                                (default: convexDecomposition)
   --mass                        The mass (in kg) to assign to the converted asset. (default: None)
 
 """
 
-"""Launch Isaac Sim Simulator first."""
-
-
 import argparse
 
-from isaaclab.app import AppLauncher
+from isaaclab.app import add_launcher_args, launch_simulation
+from isaaclab.utils import instantiate, to_dict
 
-# add argparse arguments
+# Define collision approximation choices (must be defined before parser)
+_valid_collision_approx = [
+    "convexDecomposition",
+    "convexHull",
+    "triangleMesh",
+    "meshSimplification",
+    "sdf",
+    "boundingCube",
+    "boundingSphere",
+    "none",
+]
+
 parser = argparse.ArgumentParser(description="Utility to convert a mesh file into USD format.")
 parser.add_argument("input", type=str, help="The path to the input mesh file.")
 parser.add_argument("output", type=str, help="The path to store the USD file.")
@@ -57,11 +67,8 @@ parser.add_argument(
     "--collision-approximation",
     type=str,
     default="convexDecomposition",
-    choices=["convexDecomposition", "convexHull", "boundingCube", "boundingSphere", "meshSimplification", "none"],
-    help=(
-        'The method used for approximating collision mesh. Set to "none" '
-        "to not add a collision mesh to the converted mesh."
-    ),
+    choices=_valid_collision_approx,
+    help="The method used for approximating the collision mesh. Set to 'none' to disable collision mesh generation.",
 )
 parser.add_argument(
     "--mass",
@@ -69,28 +76,62 @@ parser.add_argument(
     default=None,
     help="The mass (in kg) to assign to the converted asset. If not provided, then no mass is added.",
 )
-# append AppLauncher cli args
-AppLauncher.add_app_launcher_args(parser)
-# parse the arguments
+add_launcher_args(parser)
 args_cli = parser.parse_args()
 
-# launch omniverse app
-app_launcher = AppLauncher(args_cli)
-simulation_app = app_launcher.app
-
-"""Rest everything follows."""
-
-import contextlib
 import os
 
-import carb
-import isaacsim.core.utils.stage as stage_utils
-import omni.kit.app
+from isaaclab_isaacsim.physics import PhysxCfg
 
-from isaaclab.sim.converters import MeshConverter, MeshConverterCfg
+import isaaclab.sim as sim_utils
+from isaaclab.assets import AssetBaseCfg
+from isaaclab.scene import InteractiveSceneCfg
+from isaaclab.sim.converters import MeshConverterCfg
 from isaaclab.sim.schemas import schemas_cfg
 from isaaclab.utils.assets import check_file_path
 from isaaclab.utils.dict import print_dict
+
+# Mesh-collision approximation token authored for each collision approximation choice.
+# A triangle-mesh collider uses the "none" token (the mesh itself is the collider).
+collision_approximation_map = {
+    "convexDecomposition": "convexDecomposition",
+    "convexHull": "convexHull",
+    "triangleMesh": "none",
+    "meshSimplification": "meshSimplification",
+    "sdf": "sdf",
+    "boundingCube": "boundingCube",
+    "boundingSphere": "boundingSphere",
+    "none": None,
+}
+
+
+def preview(usd_path: str, sim_cfg: sim_utils.SimulationCfg) -> None:
+    """Open the converted asset in the visualizer selected on the command line.
+
+    Args:
+        usd_path: Path of the generated USD file to display.
+        sim_cfg: Simulation config resolved by :func:`~isaaclab.app.launch_simulation`.
+    """
+    if not sim_cfg.visualizer_cfgs:
+        return
+
+    # The physics backend ingests the USD stage and every visualizer renders the shared scene data,
+    # so no backend-specific code is needed here. Physics is not stepped -- the
+    # asset is shown in its imported pose until the visualizer window is closed.
+    sim = sim_utils.SimulationContext(sim_cfg)
+    scene_cfg = InteractiveSceneCfg(num_envs=1, env_spacing=0.0)
+    scene_cfg.light = AssetBaseCfg(
+        prim_path="/World/Light", spawn=sim_utils.DomeLightCfg(intensity=3000.0, color=(0.75, 0.75, 0.75))
+    )
+    scene_cfg.asset = AssetBaseCfg(prim_path="/World/ConvertedAsset", spawn=sim_utils.UsdFileCfg(usd_path=usd_path))
+    _scene = instantiate(scene_cfg)
+    sim.reset()
+
+    # Checked per visualizer rather than through ``SimulationContext.is_running``:
+    # that predicate also reports True for an empty visualizer list (headless stepping), and ``render``
+    # drops visualizers once they close, so the preview would never exit.
+    while any(viz.is_running() and not viz.is_closed for viz in sim.visualizers):
+        sim.render()
 
 
 def main():
@@ -108,16 +149,29 @@ def main():
 
     # Mass properties
     if args_cli.mass is not None:
-        mass_props = schemas_cfg.MassPropertiesCfg(mass=args_cli.mass)
-        rigid_props = schemas_cfg.RigidBodyPropertiesCfg()
+        mass_props = schemas_cfg.MassCfg(mass=args_cli.mass)
+        rigid_props = schemas_cfg.UsdPhysicsRigidBodyCfg()
     else:
         mass_props = None
         rigid_props = None
 
     # Collision properties
-    collision_props = schemas_cfg.CollisionPropertiesCfg(collision_enabled=args_cli.collision_approximation != "none")
+    collision_props = schemas_cfg.UsdPhysicsCollisionCfg(collision_enabled=args_cli.collision_approximation != "none")
 
     # Create Mesh converter config
+    approximation_name = collision_approximation_map.get(args_cli.collision_approximation)
+    if approximation_name is None and args_cli.collision_approximation != "none":
+        valid_keys = ", ".join(sorted(collision_approximation_map.keys()))
+        raise ValueError(
+            f"Invalid collision approximation type '{args_cli.collision_approximation}'. "
+            f"Valid options are: {valid_keys}."
+        )
+    collision_cfg = (
+        schemas_cfg.UsdPhysicsMeshCollisionCfg(mesh_approximation_name=approximation_name)
+        if approximation_name is not None
+        else None
+    )
+
     mesh_converter_cfg = MeshConverterCfg(
         mass_props=mass_props,
         rigid_props=rigid_props,
@@ -127,7 +181,7 @@ def main():
         usd_dir=os.path.dirname(dest_path),
         usd_file_name=os.path.basename(dest_path),
         make_instanceable=args_cli.make_instanceable,
-        collision_approximation=args_cli.collision_approximation,
+        mesh_collision_props=collision_cfg,
     )
 
     # Print info
@@ -135,41 +189,25 @@ def main():
     print("-" * 80)
     print(f"Input Mesh file: {mesh_path}")
     print("Mesh importer config:")
-    print_dict(mesh_converter_cfg.to_dict(), nesting=0)
+    print_dict(to_dict(mesh_converter_cfg), nesting=0)
     print("-" * 80)
     print("-" * 80)
 
-    # Create Mesh converter and import the file
-    mesh_converter = MeshConverter(mesh_converter_cfg)
-    # print output
-    print("Mesh importer output:")
-    print(f"Generated USD file: {mesh_converter.usd_path}")
-    print("-" * 80)
-    print("-" * 80)
+    sim_cfg = sim_utils.SimulationCfg(physics=PhysxCfg())
+    with launch_simulation(sim_cfg, args_cli):
+        # the mesh converter imports Kit modules, so load it after Kit starts
+        from isaaclab.sim.converters import MeshConverter
 
-    # Determine if there is a GUI to update:
-    # acquire settings interface
-    carb_settings_iface = carb.settings.get_settings()
-    # read flag for whether a local GUI is enabled
-    local_gui = carb_settings_iface.get("/app/window/enabled")
-    # read flag for whether livestreaming GUI is enabled
-    livestream_gui = carb_settings_iface.get("/app/livestream/enabled")
+        # Create Mesh converter and import the file
+        mesh_converter = MeshConverter(mesh_converter_cfg)
+        # print output
+        print("Mesh importer output:")
+        print(f"Generated USD file: {mesh_converter.usd_path}")
+        print("-" * 80)
+        print("-" * 80)
 
-    # Simulate scene (if not headless)
-    if local_gui or livestream_gui:
-        # Open the stage with USD
-        stage_utils.open_stage(mesh_converter.usd_path)
-        # Reinitialize the simulation
-        app = omni.kit.app.get_app_interface()
-        # Run simulation
-        with contextlib.suppress(KeyboardInterrupt):
-            while app.is_running():
-                # perform step
-                app.update()
+        preview(mesh_converter.usd_path, sim_cfg)
 
 
 if __name__ == "__main__":
-    # run the main function
     main()
-    # close sim app
-    simulation_app.close()

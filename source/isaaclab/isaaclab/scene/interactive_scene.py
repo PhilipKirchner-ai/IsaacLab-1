@@ -1,35 +1,61 @@
-# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-import torch
+from __future__ import annotations
+
+import copy
+import logging
+import weakref
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import carb
-import omni.log
-import omni.usd
-from isaacsim.core.cloner import GridCloner
-from isaacsim.core.prims import XFormPrim
-from pxr import PhysxSchema
+import numpy as np
 
-import isaaclab.sim as sim_utils
-from isaaclab.assets import (
+if TYPE_CHECKING:
+    from ..terrains.terrain_importer import TerrainImporter
+
+import torch
+import warp as wp
+
+# Note: This is a temporary import for the VisuoTactileSensorCfg class.
+# It will be removed once the VisuoTactileSensor class is added to the core Isaac Lab framework.
+from isaaclab_contrib.sensors.tacsl_sensor import VisuoTactileSensorCfg
+
+from .. import cloner
+from .. import sim as sim_utils
+from ..assets import (
     Articulation,
     ArticulationCfg,
+    Asset,
     AssetBaseCfg,
+    CableObject,
+    CableObjectCfg,
     DeformableObject,
     DeformableObjectCfg,
     RigidObject,
     RigidObjectCfg,
     RigidObjectCollection,
     RigidObjectCollectionCfg,
+    SurfaceGripper,
+    SurfaceGripperCfg,
+    VisualMaterial,
+    VisualMaterialCfg,
 )
-from isaaclab.sensors import ContactSensorCfg, FrameTransformerCfg, SensorBase, SensorBaseCfg
-from isaaclab.terrains import TerrainImporter, TerrainImporterCfg
-
+from ..markers import VisualizationMarkers, VisualizationMarkersCfg
+from ..physics import PhysicsEvent, PhysicsManager
+from ..sensors import CameraCfg, ContactSensorCfg, FrameTransformerCfg, LidarCfg, SensorBase, SensorBaseCfg
+from ..sim import SimulationContext
+from ..sim.usd_export import UsdExporter
+from ..sim.utils.stage import get_current_stage, get_current_stage_id
+from ..utils import instantiate, string_to_callable, validate
 from .interactive_scene_cfg import InteractiveSceneCfg
+
+if TYPE_CHECKING:
+    from pxr import Sdf  # noqa: F401
+
+logger = logging.getLogger(__name__)
 
 
 class InteractiveScene:
@@ -37,23 +63,10 @@ class InteractiveScene:
 
     The interactive scene parses the :class:`InteractiveSceneCfg` class to create the scene.
     Based on the specified number of environments, it clones the entities and groups them into different
-    categories (e.g., articulations, sensors, etc.).
-
-    Cloning can be performed in two ways:
-
-    * For tasks where all environments contain the same assets, a more performant cloning paradigm
-      can be used to allow for faster environment creation. This is specified by the ``replicate_physics`` flag.
-
-      .. code-block:: python
-
-          scene = InteractiveScene(cfg=InteractiveSceneCfg(replicate_physics=True))
-
-    * For tasks that require having separate assets in the environments, ``replicate_physics`` would have to
-      be set to False, which will add some costs to the overall startup time.
-
-      .. code-block:: python
-
-          scene = InteractiveScene(cfg=InteractiveSceneCfg(replicate_physics=False))
+    categories (e.g., articulations, sensors, etc.). It builds one clone plan for all environments and
+    dispatches each asset to its declared clone contexts. Heterogeneous per-environment assets are
+    declared through :attr:`~isaaclab.scene.InteractiveSceneCfg.clone_cfg` and
+    :attr:`~isaaclab.cloner.CloneCfg.clone_combinations`.
 
     Each entity is registered to scene based on its name in the configuration class. For example, if the user
     specifies a robot in the configuration class as follows:
@@ -61,14 +74,15 @@ class InteractiveScene:
     .. code-block:: python
 
         from isaaclab.scene import InteractiveSceneCfg
-        from isaaclab.utils import configclass
+        from isaaclab.utils import configclass, replace
 
         from isaaclab_assets.robots.anymal import ANYMAL_C_CFG
 
+
         @configclass
         class MySceneCfg(InteractiveSceneCfg):
-
-            robot = ANYMAL_C_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+            # ANYmal-C robot spawned in each environment
+            robot = replace(ANYMAL_C_CFG, prim_path="{ENV_REGEX_NS}/Robot")
 
     Then the robot can be accessed from the scene as follows:
 
@@ -83,14 +97,6 @@ class InteractiveScene:
         robot = scene["robot"]
         # access the robot based on its type
         robot = scene.articulations["robot"]
-
-    If the :class:`InteractiveSceneCfg` class does not include asset entities, the cloning process
-    can still be triggered if assets were added to the stage outside of the :class:`InteractiveScene` class:
-
-    .. code-block:: python
-
-        scene = InteractiveScene(cfg=InteractiveSceneCfg(num_envs=128, replicate_physics=True))
-        scene.clone_environments()
 
     .. note::
         It is important to note that the scene only performs common operations on the entities. For example,
@@ -107,114 +113,163 @@ class InteractiveScene:
         Args:
             cfg: The configuration class for the scene.
         """
-        # check that the config is valid
-        cfg.validate()
-        # store inputs
+        validate(cfg)
         self.cfg = cfg
-        # initialize scene elements
         self._terrain = None
-        self._articulations = dict()
-        self._deformable_objects = dict()
-        self._rigid_objects = dict()
-        self._rigid_object_collections = dict()
-        self._sensors = dict()
-        self._extras = dict()
-        # obtain the current stage
-        self.stage = omni.usd.get_context().get_stage()
-        # physics scene path
+        self._articulations = {}
+        self._cable_objects = {}
+        self._deformable_objects = {}
+        self._rigid_objects = {}
+        self._rigid_object_collections = {}
+        self._sensors = {}
+        self._surface_grippers = {}
+        self._visual_materials = {}
+        self._extras: dict[str, Asset | VisualizationMarkers] = {}
+        self.sim = SimulationContext.instance()
+        self.stage = get_current_stage()
+        self.stage_id = get_current_stage_id()
+        self.physics_backend = self.sim.backend_manager.backend_name
         self._physics_scene_path = None
-        # prepare cloner for environment replication
-        self.cloner = GridCloner(spacing=self.cfg.env_spacing)
-        self.cloner.define_base_env(self.env_ns)
-        self.env_prim_paths = self.cloner.generate_paths(f"{self.env_ns}/env", self.cfg.num_envs)
-        # create source prim
-        self.stage.DefinePrim(self.env_prim_paths[0], "Xform")
+        clone_cfg = self.cloner_cfg = copy.deepcopy(self.cfg.clone_cfg)
+        # the template is authoritative; the regex form is the same namespace spelled for matching
+        self._env_fmt = clone_cfg.clone_template
+        self.env_prim_paths = [self._env_fmt.format(i) for i in range(self.cfg.num_envs)]
+        self._ALL_INDICES = torch.arange(self.cfg.num_envs, dtype=torch.long, device=self.device)
 
-        # when replicate_physics=False, we assume heterogeneous environments and clone the xforms first.
-        # this triggers per-object level cloning in the spawner.
-        if not self.cfg.replicate_physics:
-            # clone the env xform
-            env_origins = self.cloner.clone(
-                source_prim_path=self.env_prim_paths[0],
-                prim_paths=self.env_prim_paths,
-                replicate_physics=False,
-                copy_from_source=True,
-                enable_env_ids=self.cfg.filter_collisions,  # this won't do anything because we are not replicating physics
-            )
-            self._default_env_origins = torch.tensor(env_origins, device=self.device, dtype=torch.float32)
+        self._global_prim_paths = []
+        asset_cfgs, world_prototypes, weights = self._collect_asset_cfgs()
+        cfg_fields = InteractiveSceneCfg.__dataclass_fields__
+        scene_from_cfg = any(name not in cfg_fields and cfg is not None for name, cfg in vars(self.cfg).items())
+        if scene_from_cfg:
+            options = dict(env_template=self._env_fmt, world_prototypes=world_prototypes, weights=weights)
+            options.update(clone_strategy=clone_cfg.clone_strategy)
+            with cloner.ReplicateSession(asset_cfgs, self.num_envs, self.cfg.env_spacing, **options) as session:
+                positions = session.plan.positions
+                self._add_entities_from_cfg()
         else:
-            # otherwise, environment origins will be initialized during cloning at the end of environment creation
-            self._default_env_origins = None
+            positions = cloner.grid_transforms(self.num_envs, self.cfg.env_spacing)[0]
+            # Direct tasks may use regex spawners before declaring their clone plan.
+            self.stage.DefinePrim(self.env_prim_paths[0], "Xform")
+        self._env_origins = positions
+        self._env_origins_plan = self.sim.get_clone_plan()
 
-        self._global_prim_paths = list()
-        if self._is_scene_setup_from_cfg():
-            # add entities from config
-            self._add_entities_from_cfg()
-            # clone environments on a global scope if environment is homogeneous
-            if self.cfg.replicate_physics:
-                self.clone_environments(copy_from_source=False)
-            # replicate physics if we have more than one environment
-            # this is done to make scene initialization faster at play time
-            if self.cfg.replicate_physics and self.cfg.num_envs > 1:
-                self.cloner.replicate_physics(
-                    source_prim_path=self.env_prim_paths[0],
-                    prim_paths=self.env_prim_paths,
-                    base_env_path=self.env_ns,
-                    root_path=self.env_regex_ns.replace(".*", ""),
-                    enable_env_ids=self.cfg.filter_collisions,
-                )
+        # Collision filtering is PhysX-only (matches both physx and ovphysx).
+        if self.cfg.filter_collisions and "physx" in self.physics_backend and scene_from_cfg:
+            self.filter_collisions(self._global_prim_paths)
 
-            # since env_ids is only applicable when replicating physics, we have to fallback to the previous method
-            # to filter collisions if replicate_physics is not enabled
-            # additionally, env_ids is only supported in GPU simulation
-            if (not self.cfg.replicate_physics and self.cfg.filter_collisions) or self.device == "cpu":
-                self.filter_collisions(self._global_prim_paths)
+        # The USD export compares the engine with what it loaded, so a scene that exports reads that before
+        # assets (order 10) write to it.
+        self._usd_export_base = None
+        if self.cfg.export_usd_path is not None:
+            scene = weakref.proxy(self)
+            self._usd_export_base_handle = self.sim.backend_manager.register_callback(
+                lambda payload: PhysicsManager.safe_callback_invoke(lambda: scene._read_usd_export_base()),
+                PhysicsEvent.PHYSICS_READY,
+                order=0,
+            )
+            # A stopped simulation loads the stage again when it is ready.
+            self._usd_export_base_reset_handle = self.sim.backend_manager.register_callback(
+                lambda payload: PhysicsManager.safe_callback_invoke(lambda: setattr(scene, "_usd_export_base", None)),
+                PhysicsEvent.STOP,
+            )
 
-    def clone_environments(self, copy_from_source: bool = False):
-        """Creates clones of the environment ``/World/envs/env_0``.
+    def _read_usd_export_base(self):
+        """Read the USD export's base; a failure is kept for :meth:`export_to_usd` rather than stopping the run."""
+        if self._usd_export_base is not None:
+            return  # Isaac Sim dispatches the event again after the assets have initialized, before any stop
+        try:
+            self._usd_export_base = UsdExporter(self).read_engine_base()
+        except Exception as error:
+            logger.warning(f"USD export is unavailable: reading the engine at startup failed ({error}).")
+            self._usd_export_base = error
 
-        Args:
-            copy_from_source: (bool): If set to False, clones inherit from /World/envs/env_0 and mirror its changes.
-            If True, clones are independent copies of the source prim and won't reflect its changes (start-up time
-            may increase). Defaults to False.
+    def _collect_asset_cfgs(
+        self,
+    ) -> tuple[list[Any], tuple[tuple[int | tuple[int, ...], ...], ...] | None, np.ndarray | None]:
+        """Flatten user-declared cfgs and declare shared prim roots for clone planning.
+
+        Expands :class:`~isaaclab.assets.RigidObjectCollectionCfg` into its members,
+        resolves ``{ENV_REGEX_NS}`` macros, lets an enclosing asset own nested materials,
+        and returns asset declarations and valid clone combinations.
         """
-        # check if user spawned different assets in individual environments
-        # this flag will be None if no multi asset is spawned
-        carb_settings_iface = carb.settings.get_settings()
-        has_multi_assets = carb_settings_iface.get("/isaaclab/spawn/multi_assets")
-        if has_multi_assets and self.cfg.replicate_physics:
-            omni.log.warn(
-                "Varying assets might have been spawned under different environments."
-                " However, the replicate physics flag is enabled in the 'InteractiveScene' configuration."
-                " This may adversely affect PhysX parsing. We recommend disabling this property."
+
+        cfg_fields = InteractiveSceneCfg.__dataclass_fields__
+        items = [(name, cfg) for name, cfg in self.cfg.__dict__.items() if name not in cfg_fields and cfg is not None]
+        scene_asset_names = [name for name, _ in items]
+        flat_items: list[tuple[str, Any]] = []
+        for asset_name, asset_cfg in items:
+            children = list(
+                asset_cfg.rigid_objects.values() if isinstance(asset_cfg, RigidObjectCollectionCfg) else [asset_cfg]
+            )
+            children.extend(value for value in vars(asset_cfg).values() if isinstance(value, VisualizationMarkersCfg))
+            for child in children:
+                child.prim_path = cloner.expand_env_regex_ns(child.prim_path, self._env_fmt)
+                flat_items.append((asset_name, child))
+        flat_items.sort(key=lambda item: isinstance(item[1], SensorBaseCfg))
+
+        owner_paths, visual_materials = [], []
+        for _, cfg in flat_items:
+            if isinstance(cfg, VisualMaterialCfg):
+                visual_materials.append(cfg)
+            elif isinstance(cfg, AssetBaseCfg) and cfg.spawn is not None:
+                if cloner.path.match(cfg.prim_path, self._env_fmt) is not None:
+                    owner_paths.append(cfg.prim_path)
+        nested_visual_material_ids = set()
+        for cfg in visual_materials:
+            if any(cloner.path.relative_to(cfg.prim_path, owner) not in (None, "") for owner in owner_paths):
+                nested_visual_material_ids.add(id(cfg))
+        nested_material_names = {name for name, cfg in flat_items if id(cfg) in nested_visual_material_ids}
+        scene_asset_names = [name for name in scene_asset_names if name not in nested_material_names]
+
+        combinations = self.cloner_cfg.clone_combinations
+        cfgs: list[Any] = []
+        clone_asset_names: list[str] = []
+        variant_cfgs: list[list[sim_utils.SpawnerCfg]] = []
+        prototype_indices: list[int] = []
+        prototype_count = 0
+        for asset_name, child in flat_items:
+            if id(child) in nested_visual_material_ids:
+                if child.spawn is not None:
+                    child.spawn.spawn_path = child.prim_path
+                continue
+            cfgs.append(child)
+            count = cloner.num_spawn_variants(getattr(child, "spawn", None))
+            is_per_env = cloner.path.match(child.prim_path, self._env_fmt) is not None
+            is_spawned = isinstance(child, (AssetBaseCfg, CameraCfg, LidarCfg)) and child.spawn is not None
+            if is_per_env and is_spawned and combinations:
+                clone_asset_names.append(asset_name)
+                spawn = child.spawn
+                if isinstance(spawn, sim_utils.MultiAssetSpawnerCfg):
+                    candidates = [copy.copy(candidate) for candidate in spawn.assets_cfg]
+                    if spawn.semantic_tags:
+                        for candidate in candidates:
+                            candidate.semantic_tags = [*(candidate.semantic_tags or ()), *spawn.semantic_tags]
+                elif isinstance(spawn, sim_utils.MultiUsdFileCfg) and not isinstance(spawn.usd_path, str):
+                    candidates = [copy.copy(spawn) for _ in spawn.usd_path]
+                    for candidate, usd_path in zip(candidates, spawn.usd_path, strict=True):
+                        candidate.usd_path = usd_path
+                else:
+                    candidates = [spawn]
+                variant_cfgs.append(candidates)
+                prototype_indices.extend(range(prototype_count, prototype_count + count))
+            prototype_count += count
+
+        if combinations and clone_asset_names:
+            worlds, weights = cloner.make_valid_clone_combinations(
+                clone_asset_names, variant_cfgs, combinations, all_asset_names=scene_asset_names
             )
 
-        # clone the environment
-        env_origins = self.cloner.clone(
-            source_prim_path=self.env_prim_paths[0],
-            prim_paths=self.env_prim_paths,
-            replicate_physics=self.cfg.replicate_physics,
-            copy_from_source=copy_from_source,
-            enable_env_ids=self.cfg.filter_collisions,  # this automatically filters collisions between environments
-        )
+            def remap(slot):
+                return prototype_indices[slot] if isinstance(slot, int) else tuple(remap(choice) for choice in slot)
 
-        # since env_ids is only applicable when replicating physics, we have to fallback to the previous method
-        # to filter collisions if replicate_physics is not enabled
-        # additionally, env_ids is only supported in GPU simulation
-        if (not self.cfg.replicate_physics and self.cfg.filter_collisions) or self.device == "cpu":
-            omni.log.warn(
-                "Collision filtering can only be automatically enabled when replicate_physics=True and GPU simulation."
-                " Please call scene.filter_collisions(global_prim_paths) to filter collisions across environments."
-            )
-
-        # in case of heterogeneous cloning, the env origins is specified at init
-        if self._default_env_origins is None:
-            self._default_env_origins = torch.tensor(env_origins, device=self.device, dtype=torch.float32)
+            worlds = tuple(tuple(remap(slot) for slot in world) for world in worlds)
+            return cfgs, worlds, weights
+        return cfgs, None, None
 
     def filter_collisions(self, global_prim_paths: list[str] | None = None):
         """Filter environments collisions.
 
-        Disables collisions between the environments in ``/World/envs/env_.*`` and enables collisions with the prims
+        Disables collisions between the declared environments and enables collisions with the prims
         in global prim paths (e.g. ground plane).
 
         Args:
@@ -228,12 +283,17 @@ class InteractiveScene:
             # remove duplicates in paths
             global_prim_paths = list(set(global_prim_paths))
 
+        # if "/World/collisions" already exists in the stage, we don't filter again
+        if self.stage.GetPrimAtPath("/World/collisions"):
+            return
+
         # set global prim paths list if not previously defined
         if len(self._global_prim_paths) < 1:
             self._global_prim_paths += global_prim_paths
 
         # filter collisions within each environment instance
-        self.cloner.filter_collisions(
+        cloner.filter_collisions(
+            self.stage,
             self.physics_scene_path,
             "/World/collisions",
             self.env_prim_paths,
@@ -246,8 +306,7 @@ class InteractiveScene:
         msg += f"\tNumber of environments: {self.cfg.num_envs}\n"
         msg += f"\tEnvironment spacing   : {self.cfg.env_spacing}\n"
         msg += f"\tSource prim name      : {self.env_prim_paths[0]}\n"
-        msg += f"\tGlobal prim paths     : {self._global_prim_paths}\n"
-        msg += f"\tReplicate physics     : {self.cfg.replicate_physics}"
+        msg += f"\tGlobal prim paths     : {self._global_prim_paths}"
         return msg
 
     """
@@ -258,11 +317,21 @@ class InteractiveScene:
     def physics_scene_path(self) -> str:
         """The path to the USD Physics Scene."""
         if self._physics_scene_path is None:
+            # Prefer a prim with PhysxSceneAPI applied (Isaac Sim flow).  Fall
+            # back to any UsdPhysics.Scene prim (kitless OvPhysX flow does not
+            # load the omni.physx schema, so the auto-created scene only
+            # carries the stock USD type without PhysxSceneAPI).
+            fallback_path: str | None = None
             for prim in self.stage.Traverse():
-                if prim.HasAPI(PhysxSchema.PhysxSceneAPI):
+                if "PhysxSceneAPI" in prim.GetAppliedSchemas():
                     self._physics_scene_path = prim.GetPrimPath().pathString
-                    omni.log.info(f"Physics scene prim path: {self._physics_scene_path}")
+                    logger.info(f"Physics scene prim path: {self._physics_scene_path}")
                     break
+                if fallback_path is None and prim.GetTypeName() == "PhysicsScene":
+                    fallback_path = prim.GetPrimPath().pathString
+            if self._physics_scene_path is None and fallback_path is not None:
+                self._physics_scene_path = fallback_path
+                logger.info(f"Physics scene prim path (no PhysxSceneAPI): {self._physics_scene_path}")
             if self._physics_scene_path is None:
                 raise RuntimeError("No physics scene found! Please make sure one exists.")
         return self._physics_scene_path
@@ -279,17 +348,13 @@ class InteractiveScene:
 
     @property
     def env_ns(self) -> str:
-        """The namespace ``/World/envs`` in which all environments created.
-
-        The environments are present w.r.t. this namespace under "env_{N}" prim,
-        where N is a natural number.
-        """
-        return "/World/envs"
+        """The parent namespace of the declared environment template."""
+        return self._env_fmt.rsplit("/", 1)[0]
 
     @property
     def env_regex_ns(self) -> str:
-        """The namespace ``/World/envs/env_.*`` in which all environments created."""
-        return f"{self.env_ns}/env_.*"
+        """The declared environment template with its instance slot expanded to a path expression."""
+        return self._env_fmt.format("[^/]+")
 
     @property
     def num_envs(self) -> int:
@@ -298,11 +363,16 @@ class InteractiveScene:
 
     @property
     def env_origins(self) -> torch.Tensor:
-        """The origins of the environments in the scene. Shape is (num_envs, 3)."""
+        """Per-env world origins, shape ``(num_envs, 3)``."""
         if self._terrain is not None:
             return self._terrain.env_origins
-        else:
-            return self._default_env_origins
+        plan = self.sim.get_clone_plan()
+        if plan is not None and plan is not self._env_origins_plan:
+            self._env_origins = plan.positions
+            self._env_origins_plan = plan
+        if not isinstance(self._env_origins, torch.Tensor):
+            self._env_origins = torch.as_tensor(self._env_origins, device=self._ALL_INDICES.device)
+        return self._env_origins
 
     @property
     def terrain(self) -> TerrainImporter | None:
@@ -318,6 +388,11 @@ class InteractiveScene:
     def articulations(self) -> dict[str, Articulation]:
         """A dictionary of articulations in the scene."""
         return self._articulations
+
+    @property
+    def cable_objects(self) -> dict[str, CableObject]:
+        """A dictionary of cable objects in the scene."""
+        return self._cable_objects
 
     @property
     def deformable_objects(self) -> dict[str, DeformableObject]:
@@ -340,11 +415,31 @@ class InteractiveScene:
         return self._sensors
 
     @property
-    def extras(self) -> dict[str, XFormPrim]:
-        """A dictionary of miscellaneous simulation objects that neither inherit from assets nor sensors.
+    def surface_grippers(self) -> dict[str, SurfaceGripper]:
+        """A dictionary of the surface grippers in the scene."""
+        return self._surface_grippers
 
-        The keys are the names of the miscellaneous objects, and the values are the `XFormPrim`_
-        of the corresponding prims.
+    @property
+    def visual_materials(self) -> dict[str, VisualMaterial]:
+        """Scene-declared runtime-writable visual materials."""
+        return self._visual_materials
+
+    @property
+    def clone_plan(self) -> cloner.ClonePlan | None:
+        """Clone plan owned by the active simulation.
+
+        Forwards to :meth:`SimulationContext.get_clone_plan`, which is the canonical owner.
+        The plan records the source paths, destination templates, and the per-env source
+        assignment mask. Cfg-owned scenes publish it before constructing their entities;
+        direct scenes publish it when their explicit clone lifecycle begins.
+        """
+        return self.sim.get_clone_plan()
+
+    @property
+    def extras(self) -> dict[str, Asset | VisualizationMarkers]:
+        """A dictionary of scene entities without runtime simulation views.
+
+        The keys are the names of miscellaneous authoring-only assets or visualization markers.
 
         As an example, lights or other props in the scene that do not have any attributes or properties that you
         want to alter at runtime can be added to this dictionary.
@@ -352,8 +447,6 @@ class InteractiveScene:
         Note:
             These are not reset or updated by the scene. They are mainly other prims that are not necessarily
             handled by the interactive scene, but are useful to be accessed by the user.
-
-        .. _XFormPrim: https://docs.omniverse.nvidia.com/py/isaacsim/source/isaacsim.core/docs/index.html#isaacsim.core.prims.XFormPrim
 
         """
         return self._extras
@@ -366,39 +459,81 @@ class InteractiveScene:
         """
         return self.get_state(is_relative=False)
 
+    @property
+    def is_graphable(self) -> bool:
+        """Whether :meth:`write_data_to_sim` can be recorded into a CUDA graph."""
+        writers = (
+            self._articulations,
+            self._cable_objects,
+            self._deformable_objects,
+            self._rigid_objects,
+            self._surface_grippers,
+            self._rigid_object_collections,
+        )
+        return all(asset.is_graphable for assets in writers for asset in assets.values())
+
     """
     Operations.
     """
 
-    def reset(self, env_ids: Sequence[int] | None = None):
+    def close(self) -> None:
+        """Release scene-owned surface-gripper callbacks before destroying the physics backend."""
+        for gripper in self._surface_grippers.values():
+            gripper.close()
+
+    def export_to_usd(self, path: str, env_id: int = 0) -> str:
+        """Export one environment as USD that reproduces its initialized physics.
+
+        The file keeps the scene's USD, with assets as references to their source files, and adds
+        the values the physics engine holds that an import of that USD would not produce, and the
+        initial state that articulation joints and volume deformables reset to. Call it after asset
+        initialization and before the first physics step. Other state, events after initialization, and
+        controllers are not exported. On PhysX and OvPhysX, the scene must be created with
+        :attr:`~isaaclab.scene.InteractiveSceneCfg.export_usd_path` set.
+
+        Args:
+            path: Destination USD file.
+            env_id: Environment to export. Defaults to 0.
+
+        Returns:
+            The destination path.
+        """
+        return UsdExporter(self, env_id).export(path)
+
+    def reset(self, env_ids: Sequence[int] | None = None, env_mask: wp.array | None = None) -> None:
         """Resets the scene entities.
 
         Args:
             env_ids: The indices of the environments to reset.
                 Defaults to None (all instances).
+            env_mask: Boolean mask of the environments to reset. Shape is (num_envs,). Takes precedence over
+                ``env_ids`` and resets without synchronizing the device. Defaults to None.
         """
-        # -- assets
-        for articulation in self._articulations.values():
-            articulation.reset(env_ids)
-        for deformable_object in self._deformable_objects.values():
-            deformable_object.reset(env_ids)
-        for rigid_object in self._rigid_objects.values():
-            rigid_object.reset(env_ids)
-        for rigid_object_collection in self._rigid_object_collections.values():
-            rigid_object_collection.reset(env_ids)
-        # -- sensors
-        for sensor in self._sensors.values():
-            sensor.reset(env_ids)
+        for entities in (
+            self._articulations,
+            self._cable_objects,
+            self._deformable_objects,
+            self._rigid_objects,
+            self._surface_grippers,
+            self._rigid_object_collections,
+            self._sensors,
+        ):
+            for entity in entities.values():
+                entity.reset(env_ids=env_ids, env_mask=env_mask)
 
     def write_data_to_sim(self):
         """Writes the data of the scene entities to the simulation."""
         # -- assets
         for articulation in self._articulations.values():
             articulation.write_data_to_sim()
+        for cable_object in self._cable_objects.values():
+            cable_object.write_data_to_sim()
         for deformable_object in self._deformable_objects.values():
             deformable_object.write_data_to_sim()
         for rigid_object in self._rigid_objects.values():
             rigid_object.write_data_to_sim()
+        for surface_gripper in self._surface_grippers.values():
+            surface_gripper.write_data_to_sim()
         for rigid_object_collection in self._rigid_object_collections.values():
             rigid_object_collection.write_data_to_sim()
 
@@ -408,18 +543,39 @@ class InteractiveScene:
         Args:
             dt: The amount of time passed from last :meth:`update` call.
         """
+        # Publish transforms before eager sensors read their Fabric-backed poses.
+        if not self.cfg.lazy_sensor_update:
+            self.sim.render_context.update_scene_state(self.sim.get_physics_step_count())
+
         # -- assets
         for articulation in self._articulations.values():
             articulation.update(dt)
+        for cable_object in self._cable_objects.values():
+            cable_object.update(dt)
         for deformable_object in self._deformable_objects.values():
             deformable_object.update(dt)
         for rigid_object in self._rigid_objects.values():
             rigid_object.update(dt)
         for rigid_object_collection in self._rigid_object_collections.values():
             rigid_object_collection.update(dt)
+        for surface_gripper in self._surface_grippers.values():
+            surface_gripper.update(dt)
         # -- sensors
+        force_recompute = not self.cfg.lazy_sensor_update
+        batched_sensors: list[SensorBase] = []
         for sensor in self._sensors.values():
-            sensor.update(dt, force_recompute=not self.cfg.lazy_sensor_update)
+            if force_recompute and getattr(sensor.cfg, "render_on_demand", False) is True:
+                sensor.update(dt, force_recompute=False)  # rendered when its data is read, not on every update
+            elif force_recompute and sensor.supports_batch_update:
+                # Defer buffer refresh until all sensors have advanced.
+                sensor.update(dt, force_recompute=False)
+                batched_sensors.append(sensor)
+            else:
+                sensor.update(dt, force_recompute=force_recompute)
+
+        # Process batched sensors only during eager updates.
+        if batched_sensors:
+            SensorBase._process_batch(batched_sensors)
 
     """
     Operations: Scene State.
@@ -442,43 +598,57 @@ class InteractiveScene:
         """
         # resolve env_ids
         if env_ids is None:
-            env_ids = slice(None)
+            env_ids = self._ALL_INDICES
         # articulations
         for asset_name, articulation in self._articulations.items():
             asset_state = state["articulation"][asset_name]
             # root state
-            root_pose = asset_state["root_pose"].clone()
+            root_pose = asset_state["root_pose"].clone().to(self.device)
             if is_relative:
                 root_pose[:, :3] += self.env_origins[env_ids]
-            root_velocity = asset_state["root_velocity"].clone()
-            articulation.write_root_pose_to_sim(root_pose, env_ids=env_ids)
-            articulation.write_root_velocity_to_sim(root_velocity, env_ids=env_ids)
+            root_velocity = asset_state["root_velocity"].clone().to(self.device)
+            articulation.write_root_pose_to_sim_index(root_pose=root_pose, env_ids=env_ids)
+            articulation.write_root_velocity_to_sim_index(root_velocity=root_velocity, env_ids=env_ids)
             # joint state
-            joint_position = asset_state["joint_position"].clone()
-            joint_velocity = asset_state["joint_velocity"].clone()
-            articulation.write_joint_state_to_sim(joint_position, joint_velocity, env_ids=env_ids)
+            joint_position = asset_state["joint_position"].clone().to(self.device)
+            joint_velocity = asset_state["joint_velocity"].clone().to(self.device)
+            articulation.write_joint_position_to_sim_index(position=joint_position, env_ids=env_ids)
+            articulation.write_joint_velocity_to_sim_index(velocity=joint_velocity, env_ids=env_ids)
             # FIXME: This is not generic as it assumes PD control over the joints.
             #   This assumption does not hold for effort controlled joints.
-            articulation.set_joint_position_target(joint_position, env_ids=env_ids)
-            articulation.set_joint_velocity_target(joint_velocity, env_ids=env_ids)
+            articulation.set_joint_position_target_index(target=joint_position, env_ids=env_ids)
+            articulation.set_joint_velocity_target_index(target=joint_velocity, env_ids=env_ids)
+        # cable objects
+        for asset_name, cable_object in self._cable_objects.items():
+            asset_state = state["cable_object"][asset_name]
+            segment_pose = asset_state["segment_pose"].clone().to(self.device)
+            if is_relative:
+                segment_pose[..., :3] += self.env_origins[env_ids, None, :]
+            segment_velocity = asset_state["segment_velocity"].clone().to(self.device)
+            cable_object.write_segment_pose_to_sim_index(segment_pose=segment_pose, env_ids=env_ids)
+            cable_object.write_segment_velocity_to_sim_index(segment_velocity=segment_velocity, env_ids=env_ids)
         # deformable objects
         for asset_name, deformable_object in self._deformable_objects.items():
             asset_state = state["deformable_object"][asset_name]
-            nodal_position = asset_state["nodal_position"].clone()
+            nodal_position = asset_state["nodal_position"].clone().to(self.device)
             if is_relative:
-                nodal_position[:, :3] += self.env_origins[env_ids]
-            nodal_velocity = asset_state["nodal_velocity"].clone()
+                nodal_position += self.env_origins[env_ids, None, :]
+            nodal_velocity = asset_state["nodal_velocity"].clone().to(self.device)
             deformable_object.write_nodal_pos_to_sim(nodal_position, env_ids=env_ids)
             deformable_object.write_nodal_velocity_to_sim(nodal_velocity, env_ids=env_ids)
         # rigid objects
         for asset_name, rigid_object in self._rigid_objects.items():
             asset_state = state["rigid_object"][asset_name]
-            root_pose = asset_state["root_pose"].clone()
+            root_pose = asset_state["root_pose"].clone().to(self.device)
             if is_relative:
                 root_pose[:, :3] += self.env_origins[env_ids]
-            root_velocity = asset_state["root_velocity"].clone()
-            rigid_object.write_root_pose_to_sim(root_pose, env_ids=env_ids)
-            rigid_object.write_root_velocity_to_sim(root_velocity, env_ids=env_ids)
+            root_velocity = asset_state["root_velocity"].clone().to(self.device)
+            rigid_object.write_root_pose_to_sim_index(root_pose=root_pose, env_ids=env_ids)
+            rigid_object.write_root_velocity_to_sim_index(root_velocity=root_velocity, env_ids=env_ids)
+        # surface grippers
+        for asset_name, surface_gripper in self._surface_grippers.items():
+            asset_state = state["gripper"][asset_name]
+            surface_gripper.set_grippers_command(asset_state, indices=env_ids)
 
         # write data to simulation to make sure initial state is set
         # this propagates the joint targets to the simulation
@@ -490,6 +660,7 @@ class InteractiveScene:
         Based on the type of the entity, the state comprises of different components.
 
         * For an articulation, the state comprises of the root pose, root velocity, and joint position and velocity.
+        * For a cable object, the state comprises of the segment pose and velocity.
         * For a deformable object, the state comprises of the nodal position and velocity.
         * For a rigid object, the state comprises of the root pose and root velocity.
 
@@ -512,14 +683,20 @@ class InteractiveScene:
                         "joint_velocity": torch.Tensor,
                     },
                 },
-                "deformable_object": {
+                "cable_object": {
                     "entity_3_name": {
+                        "segment_pose": torch.Tensor,
+                        "segment_velocity": torch.Tensor,
+                    }
+                },
+                "deformable_object": {
+                    "entity_4_name": {
                         "nodal_position": torch.Tensor,
                         "nodal_velocity": torch.Tensor,
                     }
                 },
                 "rigid_object": {
-                    "entity_4_name": {
+                    "entity_5_name": {
                         "root_pose": torch.Tensor,
                         "root_velocity": torch.Tensor,
                     }
@@ -535,36 +712,49 @@ class InteractiveScene:
         Returns:
             A dictionary of the state of the scene entities.
         """
-        state = dict()
+        state = {}
         # articulations
-        state["articulation"] = dict()
+        state["articulation"] = {}
         for asset_name, articulation in self._articulations.items():
-            asset_state = dict()
-            asset_state["root_pose"] = articulation.data.root_pose_w.clone()
+            asset_state = {}
+            asset_state["root_pose"] = articulation.data.root_pose_w.torch.clone()
             if is_relative:
                 asset_state["root_pose"][:, :3] -= self.env_origins
-            asset_state["root_velocity"] = articulation.data.root_vel_w.clone()
-            asset_state["joint_position"] = articulation.data.joint_pos.clone()
-            asset_state["joint_velocity"] = articulation.data.joint_vel.clone()
+            asset_state["root_velocity"] = articulation.data.root_vel_w.torch.clone()
+            asset_state["joint_position"] = articulation.data.joint_pos.torch.clone()
+            asset_state["joint_velocity"] = articulation.data.joint_vel.torch.clone()
             state["articulation"][asset_name] = asset_state
-        # deformable objects
-        state["deformable_object"] = dict()
-        for asset_name, deformable_object in self._deformable_objects.items():
-            asset_state = dict()
-            asset_state["nodal_position"] = deformable_object.data.nodal_pos_w.clone()
+        # cable objects
+        state["cable_object"] = {}
+        for asset_name, cable_object in self._cable_objects.items():
+            asset_state = {}
+            asset_state["segment_pose"] = cable_object.data.segment_pose_w.torch.clone()
             if is_relative:
-                asset_state["nodal_position"][:, :3] -= self.env_origins
-            asset_state["nodal_velocity"] = deformable_object.data.nodal_vel_w.clone()
+                asset_state["segment_pose"][..., :3] -= self.env_origins[:, None, :]
+            asset_state["segment_velocity"] = cable_object.data.segment_velocity_w.torch.clone()
+            state["cable_object"][asset_name] = asset_state
+        # deformable objects
+        state["deformable_object"] = {}
+        for asset_name, deformable_object in self._deformable_objects.items():
+            asset_state = {}
+            asset_state["nodal_position"] = deformable_object.data.nodal_pos_w.torch.clone()
+            if is_relative:
+                asset_state["nodal_position"] -= self.env_origins[:, None, :]
+            asset_state["nodal_velocity"] = deformable_object.data.nodal_vel_w.torch.clone()
             state["deformable_object"][asset_name] = asset_state
         # rigid objects
-        state["rigid_object"] = dict()
+        state["rigid_object"] = {}
         for asset_name, rigid_object in self._rigid_objects.items():
-            asset_state = dict()
-            asset_state["root_pose"] = rigid_object.data.root_pose_w.clone()
+            asset_state = {}
+            asset_state["root_pose"] = rigid_object.data.root_pose_w.torch.clone()
             if is_relative:
                 asset_state["root_pose"][:, :3] -= self.env_origins
-            asset_state["root_velocity"] = rigid_object.data.root_vel_w.clone()
+            asset_state["root_velocity"] = rigid_object.data.root_vel_w.torch.clone()
             state["rigid_object"][asset_name] = asset_state
+        # surface grippers
+        state["gripper"] = {}
+        for asset_name, gripper in self._surface_grippers.items():
+            state["gripper"][asset_name] = wp.to_torch(gripper.state).clone()
         return state
 
     """
@@ -580,10 +770,13 @@ class InteractiveScene:
         all_keys = ["terrain"]
         for asset_family in [
             self._articulations,
+            self._cable_objects,
             self._deformable_objects,
             self._rigid_objects,
             self._rigid_object_collections,
             self._sensors,
+            self._surface_grippers,
+            self._visual_materials,
             self._extras,
         ]:
             all_keys += list(asset_family.keys())
@@ -598,7 +791,6 @@ class InteractiveScene:
         Returns:
             The scene entity.
         """
-        # check if it is a terrain
         if key == "terrain":
             return self._terrain
 
@@ -606,10 +798,13 @@ class InteractiveScene:
         # check if it is in other dictionaries
         for asset_family in [
             self._articulations,
+            self._cable_objects,
             self._deformable_objects,
             self._rigid_objects,
             self._rigid_object_collections,
             self._sensors,
+            self._surface_grippers,
+            self._visual_materials,
             self._extras,
         ]:
             out = asset_family.get(key)
@@ -624,79 +819,89 @@ class InteractiveScene:
     Internal methods.
     """
 
-    def _is_scene_setup_from_cfg(self) -> bool:
-        """Check if scene entities are setup from the config or not.
-
-        Returns:
-            True if scene entities are setup from the config, False otherwise.
-        """
-        return any(
-            not (asset_name in InteractiveSceneCfg.__dataclass_fields__ or asset_cfg is None)
-            for asset_name, asset_cfg in self.cfg.__dict__.items()
-        )
-
-    def _add_entities_from_cfg(self):
+    def _add_entities_from_cfg(self):  # noqa: C901
         """Add scene entities from the config."""
+        from ..terrains.terrain_importer_cfg import TerrainImporterCfg  # noqa: PLC0415
+
         # store paths that are in global collision filter
         self._global_prim_paths = list()
-        # parse the entire scene config and resolve regex
-        for asset_name, asset_cfg in self.cfg.__dict__.items():
-            # skip keywords
-            # note: easier than writing a list of keywords: [num_envs, env_spacing, lazy_sensor_update]
-            if asset_name in InteractiveSceneCfg.__dataclass_fields__ or asset_cfg is None:
-                continue
-            # resolve regex
-            if hasattr(asset_cfg, "prim_path"):
-                asset_cfg.prim_path = asset_cfg.prim_path.format(ENV_REGEX_NS=self.env_regex_ns)
+        # Parent prototypes must exist before anything spawned below them; sensors initialize last.
+        cfg_fields = InteractiveSceneCfg.__dataclass_fields__
+        all_items = [(name, cfg) for name, cfg in vars(self.cfg).items() if name not in cfg_fields and cfg is not None]
+        ordered_items = sorted(
+            all_items,
+            key=lambda item: (
+                isinstance(item[1], SensorBaseCfg),
+                len(sim_utils.split_path_expr(getattr(item[1], "prim_path", ""))),
+            ),
+        )
+
+        for asset_name, asset_cfg in ordered_items:
             # create asset
             if isinstance(asset_cfg, TerrainImporterCfg):
                 # terrains are special entities since they define environment origins
                 asset_cfg.num_envs = self.cfg.num_envs
                 asset_cfg.env_spacing = self.cfg.env_spacing
-                self._terrain = asset_cfg.class_type(asset_cfg)
+                self._terrain = instantiate(asset_cfg)
             elif isinstance(asset_cfg, ArticulationCfg):
-                self._articulations[asset_name] = asset_cfg.class_type(asset_cfg)
+                self._articulations[asset_name] = instantiate(asset_cfg)
+            elif isinstance(asset_cfg, CableObjectCfg):
+                self._cable_objects[asset_name] = instantiate(asset_cfg)
             elif isinstance(asset_cfg, DeformableObjectCfg):
-                self._deformable_objects[asset_name] = asset_cfg.class_type(asset_cfg)
+                self._deformable_objects[asset_name] = instantiate(asset_cfg)
             elif isinstance(asset_cfg, RigidObjectCfg):
-                self._rigid_objects[asset_name] = asset_cfg.class_type(asset_cfg)
+                self._rigid_objects[asset_name] = instantiate(asset_cfg)
             elif isinstance(asset_cfg, RigidObjectCollectionCfg):
-                for rigid_object_cfg in asset_cfg.rigid_objects.values():
-                    rigid_object_cfg.prim_path = rigid_object_cfg.prim_path.format(ENV_REGEX_NS=self.env_regex_ns)
-                self._rigid_object_collections[asset_name] = asset_cfg.class_type(asset_cfg)
+                self._rigid_object_collections[asset_name] = instantiate(asset_cfg)
                 for rigid_object_cfg in asset_cfg.rigid_objects.values():
                     if hasattr(rigid_object_cfg, "collision_group") and rigid_object_cfg.collision_group == -1:
                         asset_paths = sim_utils.find_matching_prim_paths(rigid_object_cfg.prim_path)
                         self._global_prim_paths += asset_paths
+            elif isinstance(asset_cfg, SurfaceGripperCfg):
+                gripper_type = asset_cfg.class_type
+                if isinstance(gripper_type, str):
+                    gripper_type = string_to_callable(gripper_type)
+                self._surface_grippers[asset_name] = (
+                    gripper_type(asset_cfg, sim=self.sim) if gripper_type is SurfaceGripper else gripper_type(asset_cfg)
+                )
             elif isinstance(asset_cfg, SensorBaseCfg):
                 # Update target frame path(s)' regex name space for FrameTransformer
                 if isinstance(asset_cfg, FrameTransformerCfg):
-                    updated_target_frames = []
                     for target_frame in asset_cfg.target_frames:
-                        target_frame.prim_path = target_frame.prim_path.format(ENV_REGEX_NS=self.env_regex_ns)
-                        updated_target_frames.append(target_frame)
-                    asset_cfg.target_frames = updated_target_frames
+                        target_frame.prim_path = cloner.expand_env_regex_ns(target_frame.prim_path, self._env_fmt)
                 elif isinstance(asset_cfg, ContactSensorCfg):
-                    updated_filter_prim_paths_expr = []
-                    for filter_prim_path in asset_cfg.filter_prim_paths_expr:
-                        updated_filter_prim_paths_expr.append(filter_prim_path.format(ENV_REGEX_NS=self.env_regex_ns))
-                    asset_cfg.filter_prim_paths_expr = updated_filter_prim_paths_expr
+                    asset_cfg.filter_prim_paths_expr = [
+                        cloner.expand_env_regex_ns(p, self._env_fmt) for p in asset_cfg.filter_prim_paths_expr
+                    ]
+                    if hasattr(asset_cfg, "sensor_shape_prim_expr") and asset_cfg.sensor_shape_prim_expr:
+                        asset_cfg.sensor_shape_prim_expr = [
+                            cloner.expand_env_regex_ns(p, self._env_fmt) for p in asset_cfg.sensor_shape_prim_expr
+                        ]
+                    if hasattr(asset_cfg, "filter_shape_prim_expr") and asset_cfg.filter_shape_prim_expr:
+                        asset_cfg.filter_shape_prim_expr = [
+                            cloner.expand_env_regex_ns(p, self._env_fmt) for p in asset_cfg.filter_shape_prim_expr
+                        ]
+                elif isinstance(asset_cfg, VisuoTactileSensorCfg):
+                    if hasattr(asset_cfg, "camera_cfg") and asset_cfg.camera_cfg is not None:
+                        asset_cfg.camera_cfg.prim_path = cloner.expand_env_regex_ns(
+                            asset_cfg.camera_cfg.prim_path, self._env_fmt
+                        )
+                    if (
+                        hasattr(asset_cfg, "contact_object_prim_path_expr")
+                        and asset_cfg.contact_object_prim_path_expr is not None
+                    ):
+                        asset_cfg.contact_object_prim_path_expr = cloner.expand_env_regex_ns(
+                            asset_cfg.contact_object_prim_path_expr, self._env_fmt
+                        )
 
-                self._sensors[asset_name] = asset_cfg.class_type(asset_cfg)
-            elif isinstance(asset_cfg, AssetBaseCfg):
-                # manually spawn asset
-                if asset_cfg.spawn is not None:
-                    asset_cfg.spawn.func(
-                        asset_cfg.prim_path,
-                        asset_cfg.spawn,
-                        translation=asset_cfg.init_state.pos,
-                        orientation=asset_cfg.init_state.rot,
-                    )
-                # store xform prim view corresponding to this asset
-                # all prims in the scene are Xform prims (i.e. have a transform component)
-                self._extras[asset_name] = XFormPrim(asset_cfg.prim_path, reset_xform_properties=False)
+                self._sensors[asset_name] = instantiate(asset_cfg)
+            elif isinstance(asset_cfg, VisualMaterialCfg):
+                self._visual_materials[asset_name] = instantiate(asset_cfg)
+            elif isinstance(asset_cfg, (VisualizationMarkersCfg, AssetBaseCfg)):
+                self._extras[asset_name] = instantiate(asset_cfg)
             else:
                 raise ValueError(f"Unknown asset config type for {asset_name}: {asset_cfg}")
+
             # store global collision paths
             if hasattr(asset_cfg, "collision_group") and asset_cfg.collision_group == -1:
                 asset_paths = sim_utils.find_matching_prim_paths(asset_cfg.prim_path)
